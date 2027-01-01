@@ -1,4 +1,4 @@
-﻿﻿using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -16,7 +16,7 @@ namespace Pynelith.Setup
         internal const string ProductName = "Pynelith";
 
         /// <summary>版本标记：beta 前缀 + 版本号。</summary>
-        internal const string VersionText = "beta0.5.0";
+        internal const string VersionText = "beta0.5.1";
 
         /// <summary>版本名称（约定格式 Pynelithxx.xx.xx）：Pynelithbeta0.5.0。</summary>
         internal const string VersionName = ProductName + VersionText;

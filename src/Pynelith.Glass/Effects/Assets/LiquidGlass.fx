@@ -164,12 +164,26 @@ float4 main(float2 uv : TEXCOORD) : COLOR
     float rimAlpha = saturate(covTL * Rim.x + covBR * Rim.y);
     glass = lerp(glass, float3(1.0, 1.0, 1.0), rimAlpha);
 
-    // 05b Fresnel 边缘：越贴近轮廓越亮、迎光侧（左上）更强；强度 0 时完全关闭（默认）。
+    // 05b 边缘高光：移植参考动效 glass-surface 的 gleam() + glint()（JS 版 GLASS 着色器）。
+    //   gleam(depth, along, scale) = 锐利主光（近法线向光、指数衰减）+ 柔和远光（8px 内二次衰减）
+    //   glint(color) = 先 vivid(1.176) 提纯、再 *0.9116 + 0.1471 提亮，沿边缘朝亮线方向倒向高光色。
+    // Edge.x = 0 时整段关闭（默认 0，保持视频原版材质）。
     if (Edge.x > 0.001)
     {
-        float fres = pow(saturate(1.0 - d / max(rim * 1.5, 1e-3)), 3.0);
-        float lit = 0.35 + 0.65 * saturate(dot(n, float2(-0.7071, -0.7071)));
-        glass = lerp(glass, float3(1.0, 1.0, 1.0), saturate(fres * lit * Edge.x * 0.35));
+        float2 lightDir = float2(-0.7071, -0.7071);
+        float along = dot(n, lightDir);
+        float ang = degrees(acos(min(abs(along), 1.0)));
+        float nearLobe = max(1.0 - ang / 80.0, 0.0);
+        float farLobe = max(1.0 - ang / 52.0, 0.0);
+        float depthPx = d / max(s, 1.0);
+        float sharp = 1.57 * exp(-1.35 * depthPx) * clamp((1.0 - depthPx) * s + 0.5, 0.0, 1.0);
+        float soft = 0.4 * pow(max(1.0 - depthPx / 8.0, 0.0), 2.6);
+        float gleam = (sharp * nearLobe * (0.82 + 0.18 * nearLobe * nearLobe * nearLobe) + soft * farLobe) * Edge.x;
+
+        float lum = dot(glass, float3(0.2126, 0.7152, 0.0722));
+        float3 vivid = lerp(float3(lum, lum, lum), glass, 1.176);
+        float3 glint = clamp(vivid * 0.9116 + 0.1471, 0.0, 1.0);
+        glass = lerp(glass, glint, saturate(gleam));
     }
 
     // 抗锯齿：边界 1px 内收

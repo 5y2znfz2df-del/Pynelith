@@ -728,7 +728,13 @@ namespace Pynelith.Glass.Effects
             _captureCapacityHeight = Math.Max(_captureCapacityHeight, height);
         }
 
-        /// <summary>形变动画期间的降载开关（分层窗口在 WPF 下走软件光栅化）。</summary>
+        /// <summary>
+        /// 形变动画期间的降载开关（分层窗口在 WPF 下走软件光栅化）。
+        /// 注意：旧实现给元素挂 BitmapCache(RenderAtScale = 0.55) 降分辨率缓存，
+        /// 结果形变期间整块玻璃（含抓屏映射的桌面画面与折射）被压成 55% 再放大 ——
+        /// 肉眼就是"灵动岛下面映射的画面十分糊"，缓存首帧还会黑一下。
+        /// 现在不再降分辨率：保持 1:1 全分辨率着色，形变期间只靠提升采样帧率与省电档降载。
+        /// </summary>
         public void SetFastMode(bool fast)
         {
             if (_disposed)
@@ -736,21 +742,8 @@ namespace Pynelith.Glass.Effects
                 return;
             }
 
-            if (fast)
-            {
-                if (_surface.CacheMode is BitmapCache)
-                {
-                    return;
-                }
-
-                _surface.CacheMode = new BitmapCache
-                {
-                    RenderAtScale = 0.55,
-                    EnableClearType = false,
-                    SnapsToDevicePixels = false,
-                };
-            }
-            else if (_surface.CacheMode != null)
+            // 确保不会残留低分辨率缓存（旧版本可能已经挂上过）。
+            if (_surface.CacheMode != null)
             {
                 _surface.CacheMode = null;
             }

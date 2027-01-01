@@ -15,6 +15,42 @@
         TextOptions.TextFormattingMode="Ideal"
         FontFamily="pack://application:,,,/Pynelith.Island;component/Fonts/#PingFang SC">
 
+    <!-- 设置窗口里导航 / 搜索框的玻璃质感（悬浮层：半透明渐变 + 顶部亮线 + 柔和投影）
+         圆角与尺寸为局部视觉常量，颜色引用 DesignTokens 令牌。 -->
+    <Window.Resources>
+        <LinearGradientBrush x:Key="RailGlassBrush" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#48FFFFFF" Offset="0"/>
+            <GradientStop Color="#24FFFFFF" Offset="0.55"/>
+            <GradientStop Color="#2EFFFFFF" Offset="1"/>
+        </LinearGradientBrush>
+        <LinearGradientBrush x:Key="RailBubbleBrush" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#52FFFFFF" Offset="0"/>
+            <GradientStop Color="#30FFFFFF" Offset="1"/>
+        </LinearGradientBrush>
+        <Style x:Key="GlassTabButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="VerticalAlignment" Value="Stretch"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Root" Background="Transparent" CornerRadius="23" Padding="2,6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Root" Property="Background" Value="{DynamicResource HoverOverlayBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
     <!-- macOS 风格无边框窗口：去掉系统标题栏，保留 DWM 阴影与可拖拽缩放边框 -->
     <shell:WindowChrome.WindowChrome>
         <shell:WindowChrome CaptionHeight="0"
@@ -40,12 +76,13 @@
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <!-- macOS 顶部工具条：左侧交通灯，右侧页面标题；空白处可拖动窗口 -->
+            <!-- macOS 顶部工具条：左侧交通灯，中间页面标题，右侧搜索框与恢复默认；空白处可拖动窗口 -->
             <Grid Grid.Row="0" Background="{StaticResource SideBrush}"
                   MouseLeftButtonDown="OnTitleBarMouseDown">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="212"/>
+                    <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Orientation="Horizontal" Margin="16,0,0,0"
@@ -68,66 +105,121 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal"
-                            Margin="26,0,26,0" VerticalAlignment="Center">
-                    <Border Width="46" Height="26" CornerRadius="13" Background="{DynamicResource FieldBrush}">
-                        <TextBlock Text="‹  ›" FontSize="12"
-                                   Foreground="{StaticResource TextSecondary}"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    </Border>
+                            Margin="26,0,10,0" VerticalAlignment="Center">
                     <TextBlock x:Name="PageTitle" Text="通用"
                                FontSize="15" FontWeight="SemiBold"
-                               Margin="14,0,0,0" VerticalAlignment="Center"/>
+                               VerticalAlignment="Center"/>
                 </StackPanel>
 
-                <Border Grid.ColumnSpan="2" Height="1"
-                        Background="{StaticResource DividerBrush}"
-                        VerticalAlignment="Bottom"/>
-            </Grid>
+                <StackPanel Grid.Column="2" Orientation="Horizontal"
+                            VerticalAlignment="Center" Margin="0,0,16,0">
+                    <!-- 搜索框：由底部圆形搜索按钮展开 / 收起 -->
+                    <Border x:Name="SearchField" Visibility="Collapsed"
+                            Width="190" Height="28" CornerRadius="14"
+                            Background="{DynamicResource FieldBrush}"
+                            BorderBrush="{DynamicResource GlassBorderBrush}" BorderThickness="1"
+                            Padding="10,0" Margin="0,0,10,0">
+                        <Grid VerticalAlignment="Center">
+                            <TextBlock x:Name="SearchPlaceholder"
+                                       Text="搜索设置"
+                                       Foreground="{StaticResource TextSecondary}" FontSize="12"
+                                       VerticalAlignment="Center" IsHitTestVisible="False"/>
+                            <TextBox x:Name="SearchBox"
+                                     Background="Transparent" BorderThickness="0"
+                                     Foreground="{DynamicResource TextPrimary}" FontSize="12"
+                                     CaretBrush="{DynamicResource TextPrimary}"
+                                     VerticalAlignment="Center"
+                                     TextChanged="OnSearchTextChanged"
+                                     KeyDown="OnSearchKeyDown"/>
+                        </Grid>
+                    </Border>
 
-            <!-- 主体：左侧分页栏 + 右侧内容 -->
-            <Grid Grid.Row="1">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="212"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-
-                <Border Grid.Column="0" Background="{StaticResource SideBrush}">
-                    <DockPanel>
-                        <Border DockPanel.Dock="Top" Margin="12,10,12,10"
-                                Background="{DynamicResource HoverOverlayBrush}" CornerRadius="8" Padding="8,5">
-                            <Grid>
-                                <TextBlock x:Name="SearchPlaceholder"
-                                           Text="搜索设置"
-                                           Foreground="{StaticResource TextSecondary}" FontSize="12"
-                                           VerticalAlignment="Center" IsHitTestVisible="False"/>
-                                <TextBox x:Name="SearchBox"
-                                         Background="Transparent" BorderThickness="0"
-                                         Foreground="{DynamicResource TextPrimary}" FontSize="12"
-                                         CaretBrush="{DynamicResource TextPrimary}"
-                                         TextChanged="OnSearchTextChanged"/>
-                            </Grid>
-                        </Border>
-
-                        <StackPanel x:Name="SideStack"/>
-                    </DockPanel>
-                </Border>
-
-                <DockPanel Grid.Column="1">
-                    <TextBlock DockPanel.Dock="Bottom"
-                               x:Name="ResetLink"
+                    <TextBlock x:Name="ResetLink"
                                Text="恢复默认设置"
                                Foreground="{DynamicResource DangerBrush}"
                                FontSize="12.5"
                                Cursor="Hand"
-                               HorizontalAlignment="Center"
-                               Margin="0,10,0,18"
+                               VerticalAlignment="Center"
                                MouseLeftButtonUp="OnReset"/>
+                </StackPanel>
 
-                    <ScrollViewer VerticalScrollBarVisibility="Auto"
-                                  Padding="26,10,26,0">
-                        <Grid x:Name="PageHost"/>
-                    </ScrollViewer>
-                </DockPanel>
+                <Border Grid.ColumnSpan="3" Height="1"
+                        Background="{StaticResource DividerBrush}"
+                        VerticalAlignment="Bottom"/>
+            </Grid>
+
+            <!-- 主体：整页内容 + 悬浮在底部的液态玻璃导航条（图标 + 文字，第三张参考图样式） -->
+            <Grid Grid.Row="1">
+                <ScrollViewer VerticalScrollBarVisibility="Auto"
+                              Padding="26,10,26,104">
+                    <Grid x:Name="PageHost"/>
+                </ScrollViewer>
+
+                <StackPanel Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Bottom"
+                            Margin="0,0,0,18">
+                    <!-- 玻璃导航胶囊：底下是选中气泡，上面是均分的分页按钮 -->
+                    <Border x:Name="TabRail"
+                            Height="58" CornerRadius="29"
+                            Background="{StaticResource RailGlassBrush}"
+                            BorderBrush="#40FFFFFF" BorderThickness="1"
+                            Padding="6,0">
+                        <Border.Effect>
+                            <DropShadowEffect Color="Black" BlurRadius="24" ShadowDepth="6"
+                                              Direction="270" Opacity="0.08"
+                                              RenderingBias="Performance"/>
+                        </Border.Effect>
+                        <Grid x:Name="TabRailHost" ClipToBounds="True">
+                            <Canvas x:Name="TabCanvas" IsHitTestVisible="False">
+                                <Border x:Name="TabBubble"
+                                        Height="46" Width="0"
+                                        Canvas.Top="6" Canvas.Left="0"
+                                        CornerRadius="23"
+                                        Background="{StaticResource RailBubbleBrush}"
+                                        BorderBrush="#55FFFFFF" BorderThickness="1">
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="Black" BlurRadius="10" ShadowDepth="2"
+                                                          Direction="270" Opacity="0.12"
+                                                          RenderingBias="Performance"/>
+                                    </Border.Effect>
+                                </Border>
+                            </Canvas>
+                            <StackPanel x:Name="TabStack" VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- 圆形搜索按钮（与第三张参考图右侧的圆形搜索按钮一致） -->
+                    <Button x:Name="SearchToggle"
+                            Width="58" Height="58" Margin="12,0,0,0"
+                            Cursor="Hand"
+                            ToolTip="搜索设置" AutomationProperties.Name="搜索设置"
+                            Click="OnToggleSearch">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Root" CornerRadius="29"
+                                        Background="{StaticResource RailGlassBrush}"
+                                        BorderBrush="#40FFFFFF" BorderThickness="1">
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="Black" BlurRadius="24" ShadowDepth="6"
+                                                          Direction="270" Opacity="0.08"
+                                                          RenderingBias="Performance"/>
+                                    </Border.Effect>
+                                    <TextBlock Text="⌕" FontSize="24"
+                                               Foreground="{DynamicResource TextPrimary}"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               Margin="0,-4,0,0"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Root" Property="Background"
+                                                Value="{DynamicResource HoverOverlayBrush}"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </StackPanel>
             </Grid>
         </Grid>
     </Border>
