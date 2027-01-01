@@ -129,4 +129,72 @@ namespace Pynelith.Plugins
         /// <summary>希望宿主至少保持的动画档位。</summary>
         PluginAnimationQuality PreferredAnimationQuality { get; }
     }
+
+    /// <summary>融球提示的语义类别，宿主据此决定分离位置与默认配色。</summary>
+    public enum BlobNoticeKind
+    {
+        /// <summary>插件动作反馈。</summary>
+        Plugin = 0,
+
+        /// <summary>通知提醒。</summary>
+        Notification = 1,
+
+        /// <summary>性能告警。</summary>
+        Performance = 2,
+
+        /// <summary>AI 助手状态。</summary>
+        Siri = 3,
+
+        /// <summary>麦克风占用。</summary>
+        Microphone = 4,
+
+        /// <summary>屏幕录制。</summary>
+        ScreenRecording = 5,
+    }
+
+    /// <summary>融球状态色。</summary>
+    public enum BlobNoticeTone
+    {
+        Red,
+        Amber,
+        Yellow,
+        Blue,
+        Violet,
+        Green,
+        Critical,
+    }
+
+    /// <summary>融球内部图标。</summary>
+    public enum BlobNoticeGlyph
+    {
+        Microphone,
+        RecordDot,
+        Warning,
+        Bell,
+        Wave,
+        Check,
+        Cross,
+    }
+
+    /// <summary>
+    /// 可选能力：插件在岛上请求一个融球提示（副焦点）。
+    /// 宿主未接入融球时 <c>host as IBlobIndicatorHost</c> 为 null，插件应静默跳过。
+    /// 插件状态是短暂的提醒，不适合承载需要用户确认的内容。
+    /// </summary>
+    public interface IBlobIndicatorHost
+    {
+        /// <summary>
+        /// 请求显示 / 更新一颗融球。<paramref name="seconds"/> ≤0 表示一直显示，直到调用 <see cref="HideBlob"/>。
+        /// </summary>
+        /// <returns>宿主是否接受（融球总开关关闭时为 false）。</returns>
+        bool ShowBlob(
+            BlobNoticeKind kind,
+            BlobNoticeTone tone,
+            BlobNoticeGlyph glyph,
+            string hint,
+            int seconds);
+
+        /// <summary>收起指定类别的融球。</summary>
+        void HideBlob(BlobNoticeKind kind);
+    }
 }

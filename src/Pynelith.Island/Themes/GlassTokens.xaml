@@ -1,0 +1,54 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
+    <!--
+        Pynelith 液态玻璃材质令牌（Glass Tokens · v0.5.0）
+        数值与 C# 侧单一来源保持一致：
+          · 材质常量：Pynelith.Glass/Effects/LiquidGlassMaterial.cs
+          · 参数默认值：Pynelith.Island/Configuration/GlassSettings.cs
+          · 性能档位：Pynelith.Island/Controls/GlassProfiles.cs
+        这里的令牌用于 XAML 侧（静态底图、边框、高光、阴影、预览示意图）引用，避免在页面里硬编码。
+    -->
+
+    <!-- ===== 视频六层材质 · 默认参数（@myna/liquidglass 0.3.0 标定值） ===== -->
+    <sys:Double x:Key="GlassBlurRadius">2</sys:Double>
+    <sys:Double x:Key="GlassRefraction">1.1</sys:Double>
+    <sys:Double x:Key="GlassDispersion">0.15</sys:Double>
+    <sys:Double x:Key="GlassEdgeThickness">44</sys:Double>
+    <sys:Double x:Key="GlassFresnel">0</sys:Double>
+    <sys:Double x:Key="GlassTintMax">0.85</sys:Double>
+    <sys:Double x:Key="GlassCaptureMargin">72</sys:Double>
+
+    <!-- ===== 形态 / 表面 ===== -->
+    <sys:Double x:Key="GlassCornerRadius">24</sys:Double>
+    <sys:Double x:Key="GlassSurfaceOpacity">1.0</sys:Double>
+    <sys:Double x:Key="GlassStaticSurfaceOpacity">0.86</sys:Double>
+    <sys:Double x:Key="GlassFrostedSurfaceOpacityDark">0.86</sys:Double>
+    <sys:Double x:Key="GlassFrostedSurfaceOpacityLight">0.94</sys:Double>
+
+    <!-- ===== 自适应着色（按深浅主题，由 LiquidGlassSurface.UpdateReading 使用） ===== -->
+    <sys:Double x:Key="GlassSaturationLight">1.8</sys:Double>
+    <sys:Double x:Key="GlassSaturationDark">1.6</sys:Double>
+    <sys:Double x:Key="GlassBrightnessLight">1.06</sys:Double>
+    <sys:Double x:Key="GlassBrightnessDark">0.80</sys:Double>
+
+    <!-- ===== 两种材质（对齐 macOS 26 regular / clear） ===== -->
+    <sys:Double x:Key="GlassRegularTintScale">1.0</sys:Double>
+    <sys:Double x:Key="GlassClearTintScale">0.35</sys:Double>
+    <sys:Double x:Key="GlassRegularBlurScale">1.0</sys:Double>
+    <sys:Double x:Key="GlassClearBlurScale">0.6</sys:Double>
+
+    <!-- ===== 性能档位采样帧率（与 GlassProfiles 对应） ===== -->
+    <sys:Double x:Key="GlassFpsHigh">24</sys:Double>
+    <sys:Double x:Key="GlassFpsBalanced">16</sys:Double>
+    <sys:Double x:Key="GlassFpsEco">8</sys:Double>
+    <sys:Double x:Key="GlassFpsOff">0</sys:Double>
+
+    <!-- ===== 边框 / 高光 / 阴影（XAML 侧静态玻璃与分组卡片共用） ===== -->
+    <SolidColorBrush x:Key="GlassBorderBrush" Color="#33FFFFFF"/>
+    <SolidColorBrush x:Key="GlassHighlightBrush" Color="#66FFFFFF"/>
+    <SolidColorBrush x:Key="GlassDividerBrush" Color="#1AFFFFFF"/>
+    <sys:Double x:Key="GlassShadowBlur">24</sys:Double>
+    <sys:Double x:Key="GlassShadowDepth">6</sys:Double>
+    <sys:Double x:Key="GlassShadowOpacity">0.08</sys:Double>
+</ResourceDictionary>

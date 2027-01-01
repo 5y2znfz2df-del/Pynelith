@@ -39,6 +39,43 @@ namespace Pynelith.Island.Services.Plugins
         public IReadOnlyList<PluginMetric> Metrics { get; }
     }
 
+    /// <summary>插件事件参数（融球提示）。</summary>
+    public sealed class PluginBlobEventArgs : EventArgs
+    {
+        public PluginBlobEventArgs(
+            PluginDescriptor plugin,
+            bool show,
+            BlobNoticeKind kind,
+            BlobNoticeTone tone,
+            BlobNoticeGlyph glyph,
+            string hint,
+            int seconds)
+        {
+            Plugin = plugin;
+            Show = show;
+            Kind = kind;
+            Tone = tone;
+            Glyph = glyph;
+            Hint = hint;
+            Seconds = seconds;
+        }
+
+        public PluginDescriptor Plugin { get; }
+
+        /// <summary>true = 显示 / 更新；false = 收起。</summary>
+        public bool Show { get; }
+
+        public BlobNoticeKind Kind { get; }
+
+        public BlobNoticeTone Tone { get; }
+
+        public BlobNoticeGlyph Glyph { get; }
+
+        public string Hint { get; }
+
+        public int Seconds { get; }
+    }
+
     /// <summary>
     /// 轻量插件宿主。
     ///
@@ -105,6 +142,9 @@ namespace Pynelith.Island.Services.Plugins
         /// <summary>插件指标更新（可能来自后台线程）。</summary>
         public event EventHandler<PluginMetricsEventArgs>? MetricsUpdated;
 
+        /// <summary>插件请求融球提示（可能来自后台线程，订阅方自行切回 UI 线程）。</summary>
+        public event EventHandler<PluginBlobEventArgs>? BlobRequested;
+
         /// <summary>日志回调。</summary>
         public event Action<string>? Log;
 
@@ -131,6 +171,9 @@ namespace Pynelith.Island.Services.Plugins
         /// 参数：标题、正文、超时秒数、取消令牌；返回用户输入，取消或超时返回 null。
         /// </summary>
         public Func<string, string, int, CancellationToken, Task<string?>>? AskHandler { get; set; }
+
+        /// <summary>融球总开关（由主窗口同步配置）。关闭时插件侧的 ShowBlob 直接返回 false。</summary>
+        public bool BlobEnabled { get; set; }
 
         /// <summary>把所有监控插件的最新指标拼成一行（最多两条），供空闲态展示。</summary>
         public string MetricSummary
@@ -664,6 +707,17 @@ namespace Pynelith.Island.Services.Plugins
         /// <summary>供 <see cref="PluginHostContext"/> 调用：插件主动上报指标。</summary>
         internal void RaisePluginMetrics(PluginDescriptor descriptor, IReadOnlyList<PluginMetric> metrics)
             => RaiseMetrics(descriptor, metrics);
+
+        /// <summary>供 <see cref="PluginHostContext"/> 调用：插件请求融球提示。</summary>
+        internal void RaisePluginBlob(PluginDescriptor descriptor, PluginBlobEventArgs args)
+        {
+            if (args == null || _disposed)
+            {
+                return;
+            }
+
+            BlobRequested?.Invoke(this, args);
+        }
 
         private void RaiseNotification(PluginDescriptor descriptor, PluginNotification notification)
         {

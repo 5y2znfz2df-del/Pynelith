@@ -5,6 +5,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Pynelith.Glass.Effects;
 using Pynelith.Glass.Interop;
 
 namespace Pynelith.Glass.Backdrop
@@ -26,6 +27,30 @@ namespace Pynelith.Glass.Backdrop
     ///
     /// 请求合并：工作线程只处理最新的一次请求，抓屏慢时自动降帧而不是排队堆积。
     /// </summary>
+    /// <summary>
+    /// 一帧抓屏对应的几何快照：决定这帧怎么映射到着色器。
+    /// 必须与帧原子交接 —— 形变时当前几何每帧都在变，而上传的帧是上一拍抓的，
+    /// 拿新几何去索引旧帧会越界采样到空白（整块发黑闪一下）。
+    /// </summary>
+    internal readonly struct BackdropFrameGeometry
+    {
+        /// <summary>这帧在抓屏位图里的可见区域（设备像素，绝对坐标）。</summary>
+        public readonly Rect Viewbox;
+
+        /// <summary>玻璃左上角相对 Viewbox 原点的偏移（设备像素）。</summary>
+        public readonly Point BackdropOffset;
+
+        /// <summary>Viewbox 的像素尺寸。</summary>
+        public readonly Point BackdropSize;
+
+        public BackdropFrameGeometry(Rect viewbox, Point backdropOffset, Point backdropSize)
+        {
+            Viewbox = viewbox;
+            BackdropOffset = backdropOffset;
+            BackdropSize = backdropSize;
+        }
+    }
+
     internal sealed class ScreenSampler : IDisposable
     {
         private readonly object _gate = new object();
@@ -42,12 +67,27 @@ namespace Pynelith.Glass.Backdrop
         private int _reqWidth;
         private int _reqHeight;
         private Int32Rect _reqMask;
+        private Int32Rect _reqSample;
+        private BackdropFrameGeometry _reqGeometry;
 
         // ---- 帧交接（工作线程写入，UI 线程取走） ----
-        private byte[]? _readyBuffer;
-        private int _readyWidth;
-        private int _readyHeight;
+        // sharp：全分辨率帧，供边缘折射采样（必须锐利，否则折射看不出弯折）；
+        // blur：降采样帧，供内部磨砂采样（一次盒式平均就是磨砂，省掉逐像素多采样）。
+        private byte[]? _readySharp;
+        private int _readySharpWidth;
+        private int _readySharpHeight;
+        private byte[]? _readyBlur;
+        private int _readyBlurWidth;
+        private int _readyBlurHeight;
         private bool _hasReady;
+        private BackdropFrameGeometry _readyGeometry;
+        private (double Luminance, double Busyness) _readyReading;
+
+        /// <summary>
+        /// 最近一帧玻璃区域的平均亮度与 busyness（backdrop.tsx measure() 的一致实现）。
+        /// 供 04 着色自动透明度与 06 文字着色滞回切换使用。
+        /// </summary>
+        public (double Luminance, double Busyness) LastReading { get; private set; }
 
         // ---- GDI 资源：仅工作线程使用 ----
         private IntPtr _screenDc;
@@ -59,9 +99,16 @@ namespace Pynelith.Glass.Backdrop
         private int _dibHeight;
 
         // ---- 位图与画刷：仅 UI 线程使用 ----
-        private WriteableBitmap? _bitmap;
-        private int _bitmapWidth;
-        private int _bitmapHeight;
+        private WriteableBitmap? _sharpBitmap;
+        private int _sharpWidth;
+        private int _sharpHeight;
+        private WriteableBitmap? _blurBitmap;
+        private int _blurWidth;
+        private int _blurHeight;
+
+        // 内部磨砂的降采样倍率：越大越糊。
+        // 只作用于内部（边缘永远用全分辨率），所以可以放心调大。
+        private readonly int _downscale;
 
         // 遮罩填充的复用缓冲：按需扩容，避免每帧分配
         private int[]? _maskPixels;
@@ -69,11 +116,16 @@ namespace Pynelith.Glass.Backdrop
         private int[]? _maskBottom;
         private int[]? _maskTemp;
 
-        /// <summary>可直接作为 ShaderEffect 采样器输入的画刷（图像随采样更新）。</summary>
+        /// <summary>全分辨率背景画刷（边缘折射用，必须锐利）。</summary>
         public ImageBrush Brush { get; } = new ImageBrush { Stretch = Stretch.Fill };
 
-        public ScreenSampler()
+        /// <summary>降采样背景画刷（内部磨砂用）。</summary>
+        public ImageBrush BlurBrush { get; } = new ImageBrush { Stretch = Stretch.Fill };
+
+        public ScreenSampler(int downscale = 5)
         {
+            _downscale = Math.Max(1, downscale);
+
             _worker = new Thread(WorkerLoop)
             {
                 IsBackground = true,
@@ -92,7 +144,8 @@ namespace Pynelith.Glass.Backdrop
         ///
         /// 请求会被合并：抓屏慢时自动降帧，不会堆积成延迟越来越大的队列。
         /// </summary>
-        public void Request(int screenX, int screenY, int width, int height, Int32Rect mask)
+        public void Request(int screenX, int screenY, int width, int height, Int32Rect mask,
+            Int32Rect sampleRect = default, BackdropFrameGeometry geometry = default)
         {
             if (_disposed || width <= 0 || height <= 0)
             {
@@ -111,6 +164,8 @@ namespace Pynelith.Glass.Backdrop
                 _reqWidth = width;
                 _reqHeight = height;
                 _reqMask = mask;
+                _reqSample = sampleRect;
+                _reqGeometry = geometry;
                 _hasRequest = true;
             }
 
@@ -119,13 +174,19 @@ namespace Pynelith.Glass.Backdrop
 
         /// <summary>
         /// 把工作线程已完成的帧拷进位图（UI 线程调用）。
-        /// 返回 true 表示这一拍有新帧进入着色器。
+        /// 返回 true 表示这一拍有新帧进入着色器；<paramref name="geometry"/> 输出该帧自己的几何快照。
         /// </summary>
-        public bool TryUpload()
+        public bool TryUpload(out BackdropFrameGeometry geometry)
         {
-            byte[]? buffer;
-            int width;
-            int height;
+            byte[]? sharp;
+            byte[]? blur;
+            int sharpWidth;
+            int sharpHeight;
+            int blurWidth;
+            int blurHeight;
+            (double Luminance, double Busyness) reading;
+
+            geometry = default;
 
             lock (_gate)
             {
@@ -135,47 +196,91 @@ namespace Pynelith.Glass.Backdrop
                 }
 
                 _hasReady = false;
-                buffer = _readyBuffer;
-                _readyBuffer = null;
-                width = _readyWidth;
-                height = _readyHeight;
+                sharp = _readySharp;
+                blur = _readyBlur;
+                sharpWidth = _readySharpWidth;
+                sharpHeight = _readySharpHeight;
+                blurWidth = _readyBlurWidth;
+                blurHeight = _readyBlurHeight;
+                geometry = _readyGeometry;
+                reading = _readyReading;
+                _readySharp = null;
+                _readyBlur = null;
             }
 
-            if (buffer == null)
+            LastReading = reading;
+
+            if (sharp == null || blur == null)
+            {
+                if (sharp != null)
+                {
+                    RecycleBuffer(sharp);
+                }
+
+                if (blur != null && !ReferenceEquals(blur, sharp))
+                {
+                    RecycleBuffer(blur);
+                }
+
+                return false;
+            }
+
+            bool updated = false;
+            try
+            {
+                updated = Upload(ref _sharpBitmap, ref _sharpWidth, ref _sharpHeight, Brush, sharp, sharpWidth, sharpHeight);
+                updated |= Upload(ref _blurBitmap, ref _blurWidth, ref _blurHeight, BlurBrush, blur, blurWidth, blurHeight);
+                return updated;
+            }
+            finally
+            {
+                RecycleBuffer(sharp);
+                if (!ReferenceEquals(blur, sharp))
+                {
+                    RecycleBuffer(blur);
+                }
+            }
+        }
+
+        /// <summary>把一帧拷进 WriteableBitmap（UI 线程），必要时按新尺寸重建位图。</summary>
+        private static bool Upload(
+            ref WriteableBitmap? bitmap,
+            ref int bitmapWidth,
+            ref int bitmapHeight,
+            ImageBrush brush,
+            byte[] buffer,
+            int width,
+            int height)
+        {
+            if (width <= 0 || height <= 0)
             {
                 return false;
             }
 
+            if (bitmap == null || bitmapWidth != width || bitmapHeight != height)
+            {
+                bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+                bitmapWidth = width;
+                bitmapHeight = height;
+                brush.ImageSource = bitmap;
+            }
+
+            // 走 IntPtr 重载：bufferSize 与 stride 的单位明确是字节。
+            GCHandle handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
             try
             {
-                EnsureBitmap(width, height);
-                if (_bitmap == null)
-                {
-                    return false;
-                }
-
-                // 走 IntPtr 重载：bufferSize 与 stride 的单位明确是字节，
-                // 不会出现"传的是像素数还是字节数"的歧义。
-                GCHandle handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-                try
-                {
-                    _bitmap.WritePixels(
-                        new Int32Rect(0, 0, width, height),
-                        handle.AddrOfPinnedObject(),
-                        width * height * 4,
-                        width * 4);
-                }
-                finally
-                {
-                    handle.Free();
-                }
-
-                return true;
+                bitmap.WritePixels(
+                    new Int32Rect(0, 0, width, height),
+                    handle.AddrOfPinnedObject(),
+                    width * height * 4,
+                    width * 4);
             }
             finally
             {
-                RecycleBuffer(buffer);
+                handle.Free();
             }
+
+            return true;
         }
 
         #region 工作线程
@@ -203,6 +308,8 @@ namespace Pynelith.Glass.Backdrop
                         int width;
                         int height;
                         Int32Rect mask;
+                        Int32Rect sample;
+                        BackdropFrameGeometry geometry;
 
                         lock (_gate)
                         {
@@ -217,9 +324,11 @@ namespace Pynelith.Glass.Backdrop
                             width = _reqWidth;
                             height = _reqHeight;
                             mask = _reqMask;
+                            sample = _reqSample;
+                            geometry = _reqGeometry;
                         }
 
-                        Capture(x, y, width, height, mask);
+                        Capture(x, y, width, height, mask, sample, geometry);
                     }
                 }
             }
@@ -234,7 +343,8 @@ namespace Pynelith.Glass.Backdrop
             }
         }
 
-        private void Capture(int screenX, int screenY, int width, int height, Int32Rect mask)
+        private void Capture(int screenX, int screenY, int width, int height, Int32Rect mask,
+            Int32Rect sampleRect, BackdropFrameGeometry geometry)
         {
             if (!EnsureDib(width, height))
             {
@@ -256,24 +366,98 @@ namespace Pynelith.Glass.Backdrop
             int stride = width * 4;
             int size = stride * height;
 
-            byte[] buffer = RentBuffer(size);
-            Marshal.Copy(_bits, buffer, 0, size);
+            // 先把整帧拷成托管缓冲：避免对非托管内存逐像素 Marshal.ReadInt32。
+            byte[] full = RentBuffer(size);
+            Marshal.Copy(_bits, full, 0, size);
 
-            byte[]? dropped = null;
+            int factor = _downscale;
+            int blurWidth = Math.Max(1, width / factor);
+            int blurHeight = Math.Max(1, height / factor);
+            byte[] blur = factor > 1
+                ? Downscale(full, width, height, blurWidth, blurHeight, factor)
+                : full;
+
+            // 04 着色 / 06 文字着色：按玻璃所在区域统计平均亮度与 busyness。
+            var reading = sampleRect.Width > 0 && sampleRect.Height > 0
+                ? LiquidGlassMaterial.Measure(full, stride, width, height,
+                    sampleRect.X, sampleRect.Y, sampleRect.Width, sampleRect.Height)
+                : LiquidGlassMaterial.Measure(full, stride, width, height, 0, 0, width, height);
+
+            byte[]? droppedSharp = null;
+            byte[]? droppedBlur = null;
             lock (_gate)
             {
-                dropped = _readyBuffer;
-                _readyBuffer = buffer;
-                _readyWidth = width;
-                _readyHeight = height;
+                droppedSharp = _readySharp;
+                droppedBlur = _readyBlur;
+                _readySharp = full;
+                _readySharpWidth = width;
+                _readySharpHeight = height;
+                _readyBlur = blur;
+                _readyBlurWidth = blurWidth;
+                _readyBlurHeight = blurHeight;
+                _readyGeometry = geometry;
+                _readyReading = reading;
                 _hasReady = true;
             }
 
             // UI 线程还没来得及取走的旧帧直接丢弃：宁可少一帧，也不要延迟累积。
-            if (dropped != null)
+            if (droppedSharp != null)
             {
-                RecycleBuffer(dropped);
+                RecycleBuffer(droppedSharp);
             }
+
+            // factor == 1 时 sharp 与 blur 是同一块缓冲，不能重复回收。
+            if (droppedBlur != null && !ReferenceEquals(droppedBlur, droppedSharp))
+            {
+                RecycleBuffer(droppedBlur);
+            }
+        }
+
+        /// <summary>
+        /// 盒式平均降采样（工作线程）：每个输出像素取 factor×factor 源块的均值。
+        /// 这既是"免费的磨砂模糊"，也大幅减少上传纹理的字节数。
+        /// 输出覆盖与输入完全相同的物理区域，因此着色器的 BackdropSize/Offset 语义不变。
+        /// </summary>
+        private byte[] Downscale(byte[] src, int width, int height, int outWidth, int outHeight, int factor)
+        {
+            int outStride = outWidth * 4;
+            byte[] dst = RentBuffer(outStride * outHeight);
+            int srcStride = width * 4;
+
+            for (int oy = 0; oy < outHeight; oy++)
+            {
+                int sy0 = oy * factor;
+                int sy1 = Math.Min(height, sy0 + factor);
+                int dstRow = oy * outStride;
+
+                for (int ox = 0; ox < outWidth; ox++)
+                {
+                    int sx0 = ox * factor;
+                    int sx1 = Math.Min(width, sx0 + factor);
+
+                    int blue = 0, green = 0, red = 0, count = 0;
+                    for (int sy = sy0; sy < sy1; sy++)
+                    {
+                        int rowBase = sy * srcStride;
+                        for (int sx = sx0; sx < sx1; sx++)
+                        {
+                            int i = rowBase + sx * 4;
+                            blue += src[i];
+                            green += src[i + 1];
+                            red += src[i + 2];
+                            count++;
+                        }
+                    }
+
+                    int o = dstRow + ox * 4;
+                    dst[o] = (byte)(blue / count);
+                    dst[o + 1] = (byte)(green / count);
+                    dst[o + 2] = (byte)(red / count);
+                    dst[o + 3] = 255;
+                }
+            }
+
+            return dst;
         }
 
         /// <summary>从缓冲池取一块足够大的托管缓冲（工作线程）。</summary>
@@ -374,23 +558,6 @@ namespace Pynelith.Glass.Backdrop
 
             _dibWidth = 0;
             _dibHeight = 0;
-        }
-
-        #endregion
-
-        #region UI 线程
-
-        private void EnsureBitmap(int width, int height)
-        {
-            if (_bitmap != null && _bitmapWidth == width && _bitmapHeight == height)
-            {
-                return;
-            }
-
-            _bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
-            _bitmapWidth = width;
-            _bitmapHeight = height;
-            Brush.ImageSource = _bitmap;
         }
 
         #endregion

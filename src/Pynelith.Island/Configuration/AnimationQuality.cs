@@ -142,13 +142,16 @@ namespace Pynelith.Island.Configuration
                         allowSiriGlow: false,
                         maxFps: 60,
                         glassFrameRate: 18);
+                // 省电档不再把帧率砍到 30：外层是分层窗口（软件光栅化），30fps 的展开动画
+                // 在 60Hz / 120Hz 屏上会明显一格一格地跳，观感就是「卡顿」。
+                // 真正的省电手段是缓动积分与低采样玻璃，帧率保持 60 上限（只是上限，跑不满自然跳帧）。
                 case AnimationProfile.Eco:
                     return new AnimationTuning(
                         subStepSeconds: 0.016,
                         easedAll: true,
                         easeSecondary: true,
                         allowSiriGlow: false,
-                        maxFps: 30,
+                        maxFps: 60,
                         glassFrameRate: 12);
                 default:
                     return new AnimationTuning(

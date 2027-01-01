@@ -11,6 +11,22 @@ namespace Pynelith.Island.Services.Motion
     public readonly struct MotionFrame
     {
         public MotionFrame(double time, double x, double y, double width, double height, double radius)
+            : this(time, x, y, width, height, radius, false, 0, 0, 0)
+        {
+        }
+
+        /// <summary>带融球几何的帧：小球中心与半径同样按窗口坐标记录。</summary>
+        public MotionFrame(
+            double time,
+            double x,
+            double y,
+            double width,
+            double height,
+            double radius,
+            bool hasBlob,
+            double blobX,
+            double blobY,
+            double blobRadius)
         {
             Time = time;
             X = x;
@@ -18,6 +34,10 @@ namespace Pynelith.Island.Services.Motion
             Width = width;
             Height = height;
             Radius = radius;
+            HasBlob = hasBlob && blobRadius > 0;
+            BlobX = blobX;
+            BlobY = blobY;
+            BlobRadius = blobRadius;
         }
 
         /// <summary>相对录制开始的秒数。</summary>
@@ -35,6 +55,18 @@ namespace Pynelith.Island.Services.Motion
 
         /// <summary>圆角半径（曲率）。</summary>
         public double Radius { get; }
+
+        /// <summary>这一帧是否存在融球小球（半径大于 0 且正在展示）。</summary>
+        public bool HasBlob { get; }
+
+        /// <summary>小球中心 X。</summary>
+        public double BlobX { get; }
+
+        /// <summary>小球中心 Y。</summary>
+        public double BlobY { get; }
+
+        /// <summary>小球半径。</summary>
+        public double BlobRadius { get; }
     }
 
     /// <summary>
@@ -84,13 +116,31 @@ namespace Pynelith.Island.Services.Motion
         /// </summary>
         public bool Capture(double x, double y, double width, double height, double radius)
         {
+            return Capture(x, y, width, height, radius, false, 0, 0, 0);
+        }
+
+        /// <summary>
+        /// 记录一帧，同时带上融球小球的几何（没有小球时 hasBlob 传 false）。
+        /// </summary>
+        public bool Capture(
+            double x,
+            double y,
+            double width,
+            double height,
+            double radius,
+            bool hasBlob,
+            double blobX,
+            double blobY,
+            double blobRadius)
+        {
             if (!IsRecording)
             {
                 return false;
             }
 
             double time = _clock.Elapsed.TotalSeconds;
-            _frames.Add(new MotionFrame(time, x, y, width, height, radius));
+            _frames.Add(new MotionFrame(
+                time, x, y, width, height, radius, hasBlob, blobX, blobY, blobRadius));
 
             if (time >= MaxSeconds || _frames.Count >= MaxFrames)
             {
@@ -149,7 +199,9 @@ namespace Pynelith.Island.Services.Motion
 
     /// <summary>
     /// 把形变帧序列写成 Lottie 5.9 的 JSON。
-    /// 只用一个圆角矩形图层：位置、尺寸、圆角三条属性做关键帧，
+    /// 主图层是一个圆角矩形：位置、尺寸、圆角三条属性做关键帧；
+    /// 录制期间出现融球时再追加一个椭圆图层（位置 / 尺寸 / 透明度关键帧），
+    /// 没有小球时输出与旧版完全一致。
     /// 尺寸与位置直接取录制值，After Effects / LottieFiles 打开即所见即所得。
     /// </summary>
     public static class LottieWriter
@@ -194,15 +246,77 @@ namespace Pynelith.Island.Services.Motion
               .Append("{\"ty\":\"tr\",\"p\":{\"a\":0,\"k\":[0,0]},\"a\":{\"a\":0,\"k\":[0,0]},")
               .Append("\"s\":{\"a\":0,\"k\":[100,100]},\"r\":{\"a\":0,\"k\":0},\"o\":{\"a\":0,\"k\":100}}")
               .Append("]}]")
-              .Append(",\"ip\":0,\"op\":").Append(op).Append(",\"st\":0,\"bm\":0}")
-              .Append("],\"markers\":[]}");
+              .Append(",\"ip\":0,\"op\":").Append(op).Append(",\"st\":0,\"bm\":0}");
+
+            // 融球图层可选：整段录制里小球从未出现时，输出与旧版完全一致
+            List<Key>? blobKeys = BuildBlobKeys(keys);
+            if (blobKeys != null)
+            {
+                sb.Append(',');
+                AppendBlobLayer(sb, blobKeys, op);
+            }
+
+            sb.Append("],\"markers\":[]}");
 
             return sb.ToString();
         }
 
+        /// <summary>
+        /// 追加融球图层（椭圆）。胶囊在前、小球在后，保证主岛压在小球上层。
+        /// 隐藏帧通过透明度淡出，几何沿用最近的可见值，避免淡入时从原点飞入。
+        /// </summary>
+        private static void AppendBlobLayer(StringBuilder sb, List<Key> keys, int op)
+        {
+            sb.Append("{\"ddd\":0,\"ind\":2,\"ty\":4,\"nm\":\"Blob\",\"sr\":1,\"ks\":{");
+
+            bool alwaysVisible = true;
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (!keys[i].HasBlob)
+                {
+                    alwaysVisible = false;
+                    break;
+                }
+            }
+
+            if (alwaysVisible)
+            {
+                sb.Append("\"o\":{\"a\":0,\"k\":100}");
+            }
+            else
+            {
+                AppendProperty(sb, "o", keys, k => new[] { k.HasBlob ? 100.0 : 0.0 });
+            }
+
+            sb.Append(",\"r\":{\"a\":0,\"k\":0},");
+            AppendProperty(sb, "p", keys, k => new[] { k.BlobX, k.BlobY });
+            sb.Append(",\"a\":{\"a\":0,\"k\":[0,0,0]},\"s\":{\"a\":0,\"k\":[100,100,100]}},")
+              .Append("\"ao\":0,\"shapes\":[{\"ty\":\"gr\",\"nm\":\"Blob\",\"it\":[");
+
+            sb.Append("{\"ty\":\"el\",\"d\":1,");
+            AppendProperty(sb, "s", keys, k => new[] { k.BlobRadius * 2, k.BlobRadius * 2 });
+            sb.Append(",\"p\":{\"a\":0,\"k\":[0,0]}}");
+
+            sb.Append(",{\"ty\":\"fl\",\"c\":{\"a\":0,\"k\":[0.55,0.58,0.63,1]},\"o\":{\"a\":0,\"k\":100},\"r\":1},")
+              .Append("{\"ty\":\"tr\",\"p\":{\"a\":0,\"k\":[0,0]},\"a\":{\"a\":0,\"k\":[0,0]},")
+              .Append("\"s\":{\"a\":0,\"k\":[100,100]},\"r\":{\"a\":0,\"k\":0},\"o\":{\"a\":0,\"k\":100}}")
+              .Append("]}]")
+              .Append(",\"ip\":0,\"op\":").Append(op).Append(",\"st\":0,\"bm\":0}");
+        }
+
         private readonly struct Key
         {
-            public Key(int frame, double centerX, double centerY, double width, double height, double radius)
+            public Key(
+                int frame,
+                double centerX,
+                double centerY,
+                double width,
+                double height,
+                double radius,
+                bool hasBlob = false,
+                double blobX = 0,
+                double blobY = 0,
+                double blobRadius = 0)
             {
                 Frame = frame;
                 CenterX = centerX;
@@ -210,6 +324,10 @@ namespace Pynelith.Island.Services.Motion
                 Width = width;
                 Height = height;
                 Radius = radius;
+                HasBlob = hasBlob;
+                BlobX = blobX;
+                BlobY = blobY;
+                BlobRadius = blobRadius;
             }
 
             public int Frame { get; }
@@ -223,6 +341,14 @@ namespace Pynelith.Island.Services.Motion
             public double Height { get; }
 
             public double Radius { get; }
+
+            public bool HasBlob { get; }
+
+            public double BlobX { get; }
+
+            public double BlobY { get; }
+
+            public double BlobRadius { get; }
         }
 
         /// <summary>把帧序列换算成整数帧号，并去掉同一帧号上的重复项（保留最后一帧）。</summary>
@@ -239,7 +365,11 @@ namespace Pynelith.Island.Services.Motion
                     f.Y + f.Height * 0.5,
                     f.Width,
                     f.Height,
-                    f.Radius);
+                    f.Radius,
+                    f.HasBlob,
+                    f.BlobX,
+                    f.BlobY,
+                    f.BlobRadius);
 
                 if (keys.Count > 0 && keys[keys.Count - 1].Frame == frame)
                 {
@@ -252,6 +382,55 @@ namespace Pynelith.Island.Services.Motion
             }
 
             return keys;
+        }
+
+        /// <summary>录制中没有小球时返回 null；否则补齐隐藏帧的几何并保留可见标记。</summary>
+        private static List<Key>? BuildBlobKeys(List<Key> keys)
+        {
+            int first = -1;
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (keys[i].HasBlob)
+                {
+                    first = i;
+                    break;
+                }
+            }
+
+            if (first < 0)
+            {
+                return null;
+            }
+
+            double x = keys[first].BlobX;
+            double y = keys[first].BlobY;
+            double radius = keys[first].BlobRadius;
+            var result = new List<Key>(keys.Count);
+
+            for (int i = 0; i < keys.Count; i++)
+            {
+                Key k = keys[i];
+                if (k.HasBlob)
+                {
+                    x = k.BlobX;
+                    y = k.BlobY;
+                    radius = k.BlobRadius;
+                }
+
+                result.Add(new Key(
+                    k.Frame,
+                    k.CenterX,
+                    k.CenterY,
+                    k.Width,
+                    k.Height,
+                    k.Radius,
+                    k.HasBlob,
+                    x,
+                    y,
+                    radius));
+            }
+
+            return result;
         }
 
         private static void AppendProperty(

@@ -13,11 +13,13 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Pynelith.Glass.Effects;
 using Pynelith.Island.Configuration;
+using Pynelith.Island.Controls;
 using Pynelith.Island.Models;
 using Pynelith.Island.Services;
 using Pynelith.Island.Services.Lyrics;
@@ -84,12 +86,16 @@ namespace Pynelith.Island.Views
 
         // 玻璃层按主题动态安装/卸载：纯黑、磨砂主题下不运行抓屏，省下全部采样开销
         private LiquidGlassSurface? _glass;
+        private bool _glassCompat; // 当前玻璃是按「兼容模式（可截屏）」还是「抓屏折射」安装的
+        private string _glassTheme = string.Empty; // 当前玻璃层对应的主题
+        private string _glassProfileKey = string.Empty; // 当前玻璃层对应的性能档位键（档位 + 动画档位上限）
+        private bool _glassLight; // 当前玻璃层是否按系统浅色模式（浅色玻璃）安装
+        private bool? _lastInkLightGlass; // 上一次通过背景读数切换的玻璃明暗（避免每帧重复切资源）
         private string _appliedTheme = string.Empty;
-        private bool _appliedCompatibility;
-        private bool _glassCompatMode; // 当前玻璃层是否为可录制的兼容模式
 
-        // 空闲态内容实测宽度（时间 + 待机文字 + 监控），确保胶囊始终包得住内容
-        private double _idleMinWidth;
+        // 空闲态内容在窄胶囊下的降级显隐：放不下时先收起监控，再收起待机文字
+        private bool _idleFitHint = true;
+        private bool _idleFitMetrics = true;
 
         // 弹簧通道：形态进度 / 详情展开 / 消息面板 / 欢迎撑开 / Siri 透镜。
         // 每条通道独立积分、互不牵连；只改目标不清速度，因此动画可被随时打断并自然接管。
@@ -113,7 +119,6 @@ namespace Pynelith.Island.Views
         private double _lastGlassWidth = -1;
         private double _lastGlassHeight = -1;
         private double _lastGlassRadius = -1;
-        private double _lastGlassSplit = -1;
         private bool _glassDirty; // 配置里的玻璃参数变了，下一帧强制推给渲染模块
         private long _springStartTicks;
 
@@ -159,6 +164,7 @@ namespace Pynelith.Island.Views
         private readonly SiriConfig _siriConfig;
         private readonly SiriService? _siri;
         private LensGlowSurface? _siriGlass;
+        private bool _siriGlassCompat; // Siri 透镜当前是否按「兼容模式（可截屏）」安装
         private DispatcherTimer? _siriGlowTimer;
         private DateTime _siriGlowPhase = DateTime.MinValue;
         private double _siriGlowIntensity;
@@ -196,6 +202,11 @@ namespace Pynelith.Island.Views
 
         // 点击播放后短暂锁定图标，避免 SMTC 状态回报滞后把图标刷回旧值
         private DateTime _playGlyphLockUntil = DateTime.MinValue;
+
+        // 律动条：播放且展开面板可见时回环采样系统输出，用四段频带能量驱动竖条。
+        // 两个对象同时为空 / 非空，状态由 ApplyReactiveWaveform 统一收敛。
+        private AudioLevelMonitor? _audioLevels;
+        private DispatcherTimer? _waveTimer;
 
         // 展开面板：进度拖拽 / 音量拖拽状态
         private bool _seeking;
@@ -420,6 +431,9 @@ namespace Pynelith.Island.Views
             _media.StateChanged += OnMediaStateChanged;
             _lyrics.ManualImported += OnLyricsManualImported;
 
+            // 融球：独立的第二视觉层，命中区与协调器在这里装配
+            InitBlob();
+
             Loaded += OnLoaded;
         }
 
@@ -435,7 +449,10 @@ namespace Pynelith.Island.Views
             _dockGuardActive = true;
 
             // 静止时玻璃低频采样，形变时再提到 24fps（见 EnsureSpring）
-            _glass?.SetFrameRate(10);
+            _glass?.SetFrameRate(8);
+
+            // 融球检测器只在窗口真正显示后启动（全部为注册表轮询，不占 UI 线程）
+            ApplyBlobServices();
 
             _clockTimer.Start();
             // 歌词 / 进度心跳只在有媒体会话时运行：没有音乐时省掉 20ms 定时器
@@ -526,6 +543,9 @@ namespace Pynelith.Island.Views
             // 通知轮询也是持续的系统调用，全屏游戏时一并暂停
             _bridge?.Stop();
 
+            // 融球同样停表：全屏时不需要任何装饰动画
+            SuspendBlobTimer();
+
             Hide();
         }
 
@@ -543,9 +563,12 @@ namespace Pynelith.Island.Views
             ReassertTopmost();
             ApplyMorph(_morphSpring.Value);
 
-            _glass?.SetFrameRate(10);
+            _glass?.SetFrameRate(8);
             _clockTimer.Start();
             _topmostTimer.Start();
+
+            // 小球状态在全屏期间保留，恢复后重新起表
+            ResumeBlobTimer();
 
             _metricsRunning = Config.ShowSystemMetrics;
             if (_metricsRunning)
@@ -978,8 +1001,18 @@ namespace Pynelith.Island.Views
                 SetupBridge();
             }
 
+            // 兼容模式开关会改变玻璃实现（抓屏折射 ↔ 静态可截屏），
+            // 主玻璃与 Siri 透镜都必须重建，因此一并纳入主题重推条件。
+            bool glassCompatStale = _glass != null && _glassCompat != Config.ScreenshotCompatible;
+            bool siriCompatStale = _siriGlass != null && _siriGlassCompat != Config.ScreenshotCompatible;
+            // 性能档位落档变化（抓屏 ↔ 静态玻璃片）必须重装玻璃层；其余材质参数走 ApplyGlassMaterial 即时下发。
+            bool glassProfileStale = _glass != null
+                && !string.Equals(_glassProfileKey, GlassProfileKey(), StringComparison.Ordinal);
+
             if (!string.Equals(_appliedTheme, Config.Theme, StringComparison.Ordinal)
-                || _appliedCompatibility != Config.ScreenshotCompatible)
+                || glassCompatStale
+                || siriCompatStale
+                || glassProfileStale)
             {
                 ApplyTheme();
             }
@@ -988,9 +1021,24 @@ namespace Pynelith.Island.Views
                 // 染色浓度 / 圆角这类参数不改变胶囊尺寸，必须显式标记一次重推，
                 // 否则 ApplyGlassShape 会以"尺寸没变"为由直接返回。
                 _glassDirty = true;
+
+                // 材质参数（染色 / 折射 / 色散 / 模糊 / 边缘厚度 / Fresnel）即时下发：
+                // 兼容 / 纯黑 / 磨砂的静态底图也走同一着色器。
+                ApplyGlassMaterial();
+
+                // 静态玻璃染色较深时文字墨色要反相为浅墨；抓屏模式仍由背景读数决定，不在此覆盖。
+                bool captureNow = string.Equals(_appliedTheme, ThemeStyles.LiquidGlass, StringComparison.Ordinal)
+                    && !Config.ScreenshotCompatible;
+                if (!captureNow)
+                {
+                    bool light = Config.FollowSystemTheme
+                        && _systemTheme?.Current == SystemThemeMode.Light;
+                    ApplyForegroundPalette(StaticGlassLightForInk(light));
+                }
             }
 
             ApplyMetricsTimer();
+            ApplyReactiveWaveform();
 
             ApplyWindowSize();
             ApplyMorph(_morphSpring.Value);
@@ -1058,6 +1106,9 @@ namespace Pynelith.Island.Views
                     PluginAnimationFloor());
                 ApplyAnimationQuality();
             }
+
+            // 融球：检测器开关、阈值、通知规则都在这里重新装配
+            ApplyBlobServices();
         }
 
         /// <summary>按配置启停系统深浅色监听。</summary>
@@ -1087,164 +1138,116 @@ namespace Pynelith.Island.Views
         #region 主题与系统监控
 
         /// <summary>
-        /// 应用界面主题：液态玻璃安装抓屏玻璃层；纯黑 / 磨砂改用静态底色并卸载玻璃层。
-        /// 三套主题共用同一套排版与动画，切换只改变背景与开销，不影响胶囊尺寸。
+        /// 应用界面主题：三套主题统一使用视频《我复刻了真正的液态玻璃！》的六层材质。
+        /// - 液态玻璃：实时抓屏，着色器做模糊提亮、边缘折射、自动着色、边缘光；投影由材质层绘制；
+        /// - 兼容模式 / 纯黑 / 磨砂：不做抓屏，同一着色器渲染在静态底图上（投影、着色、边缘光、
+        ///   边缘亮线完全一致，只缺背景折射与动态提亮）。
+        /// 三套主题共用同一套排版与动画，切换只改变玻璃底图与开销，不影响胶囊尺寸。
         /// </summary>
         private void ApplyTheme()
         {
             _appliedTheme = Config.Theme;
-            _appliedCompatibility = Config.ScreenshotCompatible;
 
-            // 液态玻璃：两种模式都做实时抓屏折射。
-            // 常规模式把窗口排除出捕获（更高清，但截图/录屏里岛会消失）；
-            // 兼容模式不排除捕获（截图/录屏能看到岛），采样时遮掉自身区域避免自反馈，
-            // 折射带、色散、染色与边缘高光保持一致。
             bool liquidGlass = string.Equals(_appliedTheme, ThemeStyles.LiquidGlass, StringComparison.Ordinal);
-            bool recordableGlass = liquidGlass && _appliedCompatibility;
+            bool light = Config.FollowSystemTheme
+                && _systemTheme?.Current == SystemThemeMode.Light;
 
-            if (liquidGlass)
+            // 旧版高光 / 弧形反光叠层与视频第 5 层「边缘光」重复，统一交给材质着色器绘制。
+            CapsuleSheen.Visibility = Visibility.Collapsed;
+            CapsuleHighlight.Visibility = Visibility.Collapsed;
+
+            // 主题底色 / 描边由材质层接管（投影、着色、轮廓亮线都在玻璃层里）。
+            ThemeBackdrop.Background = Brushes.Transparent;
+            ThemeBackdrop.BorderBrush = Brushes.Transparent;
+            ThemeBackdrop.BorderThickness = new Thickness(0);
+
+            // 主题、兼容开关或系统深浅变化都需要按对应底图 / 明暗重新安装玻璃层。
+            if (_glass == null
+                || _glassCompat != Config.ScreenshotCompatible
+                || !string.Equals(_glassTheme, _appliedTheme, StringComparison.Ordinal)
+                || _glassLight != light
+                || !string.Equals(_glassProfileKey, GlassProfileKey(), StringComparison.Ordinal))
             {
-                ThemeBackdrop.Background = Brushes.Transparent;
-                ThemeBackdrop.BorderThickness = new Thickness(0);
-
-                // 从实时玻璃切到兼容玻璃（或反向）时必须重建玻璃层。
-                if (_glass == null || _glassCompatMode != recordableGlass)
-                {
-                    _glass?.Dispose();
-                    _glass = InstallGlass(recordableGlass);
-                    _glassCompatMode = recordableGlass;
-                }
-
-                // Siri 透镜的显示亲和力作用在同一个窗口上，也必须跟着一起换
-                RefreshSiriGlass();
-            }
-            else
-            {
-                if (_glass != null)
-                {
-                    _glass.Dispose();
-                    _glass = null;
-                    _glassCompatMode = false;
-                }
-
-                if (string.Equals(_appliedTheme, ThemeStyles.PureBlack, StringComparison.Ordinal))
-                {
-                    // 纯黑：不透明，零抓屏开销；用很轻的纵向渐变让弧面在纯黑里也有体积感
-                    ThemeBackdrop.Background = new LinearGradientBrush
-                    {
-                        StartPoint = new Point(0, 0),
-                        EndPoint = new Point(0, 1),
-                        GradientStops =
-                        {
-                            new GradientStop(Color.FromRgb(0x15, 0x18, 0x1E), 0.0),
-                            new GradientStop(Color.FromRgb(0x0A, 0x0C, 0x10), 0.45),
-                            new GradientStop(Color.FromRgb(0x04, 0x05, 0x07), 1.0),
-                        },
-                    };
-                    // 描边不是均匀白圈：上缘亮、腰身消失、底缘只留一线环境反光
-                    ThemeBackdrop.BorderBrush = RimBrush(0x1A, 0x05, 0x0D);
-                }
-                else
-                {
-                    // 磨砂：深黑灰半透明 + 柔和纵向渐变
-                    ThemeBackdrop.Background = new LinearGradientBrush
-                    {
-                        StartPoint = new Point(0, 0),
-                        EndPoint = new Point(0, 1),
-                        GradientStops =
-                        {
-                            new GradientStop(Color.FromArgb(0xDC, 0x23, 0x26, 0x2C), 0.0),
-                            new GradientStop(Color.FromArgb(0xE8, 0x12, 0x14, 0x18), 0.5),
-                            new GradientStop(Color.FromArgb(0xF0, 0x07, 0x08, 0x0A), 1.0),
-                        },
-                    };
-                    ThemeBackdrop.BorderBrush = RimBrush(0x1E, 0x06, 0x10);
-                }
-
-                ThemeBackdrop.BorderThickness = new Thickness(0.75);
+                _glass?.Dispose();
+                _glass = InstallGlass();
+                _glassCompat = Config.ScreenshotCompatible;
+                _glassTheme = _appliedTheme;
+                _glassLight = light;
+                _glassProfileKey = GlassProfileKey();
             }
 
-            // 系统浅色模式：纯黑 / 磨砂换成浅色配色，图标与文字反相，
-            // 避免在浅色桌面上一块黑砖头。
-            ApplySystemLightPalette(liquidGlass);
+            // 前景色（文字 / 图标）：抓屏模式由背景读数自动切换墨色，其余主题按玻璃明暗固定；
+            // 静态玻璃被染色压黑（染色程度 >= 0.5）时也用浅色墨。
+            _lastInkLightGlass = null;
+            ApplyForegroundPalette(StaticGlassLightForInk(light));
 
-            // 玻璃层重建后强制下一帧把形状参数推过去
+            // Siri 透镜是独立玻璃层：兼容开关变化时同样要重建，
+            // 否则截图/录屏里依然看不到透镜（它自己还在排除捕获）。
+            if (_siriGlass != null && _siriGlassCompat != Config.ScreenshotCompatible)
+            {
+                InstallSiriGlass();
+            }
+
+            // 玻璃层重建后强制下一帧把形状参数推过去；实际刷新由下一帧动画 / 已排队的 ApplyMorph 完成
             _lastGlassWidth = -1;
             _lastGlassHeight = -1;
             _lastGlassRadius = -1;
-            _lastGlassSplit = -1;
             _glassDirty = true;
-            ApplyMorph(_morphSpring.Value);
         }
 
         /// <summary>
-        /// 跟随系统深浅色：浅色系统下把纯黑 / 磨砂换成浅色底，
-        /// 并把前景文字与图标反相。
-        /// 液态玻璃本身是抓屏折射，背景由桌面决定，不需要改配色。
+        /// 跟随系统深浅色：重新安装玻璃层并刷新前景墨色。
+        /// 液态玻璃抓屏模式由背景平均亮度自动切换深浅玻璃（视频第 6 层）；
+        /// 纯黑 / 磨砂 / 兼容模式按系统深浅选择浅色或深色玻璃参数。
         /// </summary>
         private void ApplySystemLightPalette(bool liquidGlass)
         {
             bool light = Config.FollowSystemTheme
                 && _systemTheme?.Current == SystemThemeMode.Light;
-
-            if (light && !liquidGlass)
-            {
-                if (string.Equals(_appliedTheme, ThemeStyles.PureBlack, StringComparison.Ordinal))
-                {
-                    // 浅色纯黑：近乎白的底 + 极淡的描边
-                    ThemeBackdrop.Background = new LinearGradientBrush
-                    {
-                        StartPoint = new Point(0, 0),
-                        EndPoint = new Point(0, 1),
-                        GradientStops =
-                        {
-                            new GradientStop(Color.FromRgb(0xFA, 0xFA, 0xFC), 0.0),
-                            new GradientStop(Color.FromRgb(0xF2, 0xF3, 0xF6), 0.45),
-                            new GradientStop(Color.FromRgb(0xE9, 0xEA, 0xEE), 1.0),
-                        },
-                    };
-                    ThemeBackdrop.BorderBrush = RimBrush(0x28, 0x14, 0x1C);
-                }
-                else
-                {
-                    // 浅色磨砂：半透明白 + 柔和阴影感
-                    ThemeBackdrop.Background = new LinearGradientBrush
-                    {
-                        StartPoint = new Point(0, 0),
-                        EndPoint = new Point(0, 1),
-                        GradientStops =
-                        {
-                            new GradientStop(Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF), 0.0),
-                            new GradientStop(Color.FromArgb(0xEA, 0xF6, 0xF7, 0xFA), 0.5),
-                            new GradientStop(Color.FromArgb(0xE4, 0xEE, 0xF0, 0xF4), 1.0),
-                        },
-                    };
-                    ThemeBackdrop.BorderBrush = RimBrush(0x30, 0x16, 0x1E);
-                }
-            }
-            else if (!liquidGlass)
-            {
-                // 深色：恢复默认配色（ApplyTheme 的 else 分支已经设过，这里无需处理）
-            }
-
-            // 前景色（文字 / 图标）跟随系统深浅反相
             ApplyForegroundPalette(light);
         }
 
-        /// <summary>按系统深浅切换文字与图标的配色。</summary>
-        private void ApplyForegroundPalette(bool light)
+        /// <summary>按玻璃明暗切换文字与图标的墨色（视频第 6 层）：浅色玻璃深墨，深色玻璃浅墨。</summary>
+        private void ApplyForegroundPalette(bool lightGlass)
         {
-            var primary = light ? Color.FromRgb(0x1C, 0x1C, 0x1E) : Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF);
-            var secondary = light ? Color.FromRgb(0x6B, 0x6B, 0x70) : Color.FromArgb(0x9E, 0xFF, 0xFF, 0xFF);
-            var tertiary = light ? Color.FromRgb(0xA0, 0xA0, 0xA6) : Color.FromArgb(0x6B, 0xFF, 0xFF, 0xFF);
-            var iconPrimary = light ? Color.FromRgb(0x2C, 0x2C, 0x2E) : Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF);
-            var iconSecondary = light ? Color.FromRgb(0x7A, 0x7A, 0x80) : Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF);
+            Color primary = lightGlass ? LiquidGlassMaterial.InkDarkPrimary : LiquidGlassMaterial.InkLightPrimary;
+            Color secondary = lightGlass ? LiquidGlassMaterial.InkDarkSecondary : LiquidGlassMaterial.InkLightSecondary;
+            Color tertiary = Color.FromArgb(
+                (byte)Math.Round(secondary.A * 0.65), secondary.R, secondary.G, secondary.B);
 
             SetResource("TextPrimary", primary);
             SetResource("TextSecondary", secondary);
             SetResource("TextTertiary", tertiary);
-            SetResource("IconPrimary", iconPrimary);
-            SetResource("IconSecondary", iconSecondary);
+            SetResource("IconPrimary", primary);
+            SetResource("IconSecondary", secondary);
+        }
+
+        /// <summary>静态玻璃（兼容 / 纯黑 / 磨砂）是否按浅色玻璃配深墨：系统浅色且没被染色压黑。</summary>
+        private bool StaticGlassLightForInk(bool light)
+        {
+            bool capture = string.Equals(_appliedTheme, ThemeStyles.LiquidGlass, StringComparison.Ordinal)
+                && !Config.ScreenshotCompatible;
+            if (capture)
+            {
+                // 抓屏模式的墨色由背景读数（OnGlassReadingChanged）决定，这里仅给初始值。
+                return light;
+            }
+
+            return light && Config.GlassBlurStrength < 0.5;
+        }
+
+        /// <summary>抓屏模式下背景读数变化：视频第 6 层，按平均亮度 0.47/0.53 滞回切换深浅墨色。</summary>
+        private void OnGlassReadingChanged(GlassReading reading)
+        {
+            // reading.DarkGlass = true → 深色玻璃（浅色墨）；false → 浅色玻璃（深色墨）
+            bool lightGlass = !reading.DarkGlass;
+            if (_lastInkLightGlass == lightGlass)
+            {
+                return;
+            }
+
+            _lastInkLightGlass = lightGlass;
+            ApplyForegroundPalette(lightGlass);
         }
 
         /// <summary>更新窗口资源字典里的画刷（颜色变化时重建画刷）。</summary>
@@ -1291,42 +1294,181 @@ namespace Pynelith.Island.Views
             return brush;
         }
 
-        private LiquidGlassSurface InstallGlass(bool recordable)
+        private LiquidGlassSurface InstallGlass()
         {
-            // 两种模式只在「是否排除出抓屏」上不同：
-            // 常规模式把窗口排除，采样天然拿到干净桌面；兼容模式不排除（录屏里能看到岛），
-            // 采样时用遮罩抹掉自身区域，因此折射带、色散、边缘高光的参数与观感完全一致。
+            // 兼容模式：窗口必须能被截图/录屏拍到，因此不做抓屏。
+            // 三套主题共用同一份视频六层材质；只有液态玻璃常规模式抓屏做真实折射。
+            bool compat = Config.ScreenshotCompatible;
+            bool liquidGlass = string.Equals(_appliedTheme, ThemeStyles.LiquidGlass, StringComparison.Ordinal);
+            bool pureBlack = string.Equals(_appliedTheme, ThemeStyles.PureBlack, StringComparison.Ordinal);
+            bool darkGlass = !_glassLight;
+
+            // 材质参数：全局配置（Config.Glass）+ 胶囊上的 GlassHost 附加属性 + 性能档位三者合成。
+            // 默认值等于视频六层材质标定值，因此不调设置时观感与旧版逐像素一致。
+            GlassMaterialSpec spec = GlassHost.Resolve(CapsuleHost, Config.Glass, _quality.Level);
+            bool capture = liquidGlass && !compat && spec.Tuning.UseScreenBackdrop;
+
+            Brush? staticBackdrop = null;
+            double surfaceOpacity = 1.0;
+            if (capture)
+            {
+                // 抓屏模式：明暗与着色全部由背景读数自动决定，无需静态底图。
+            }
+            else if (liquidGlass)
+            {
+                // 液态玻璃兼容模式 / 节能档 / 关闭档：静态底图 + 半透明表面，让桌面透出。
+                staticBackdrop = _glassLight ? CreateLightStaticBrush() : CreateDarkStaticBrush();
+                surfaceOpacity = spec.StaticSurfaceOpacity;
+            }
+            else if (pureBlack)
+            {
+                // 纯黑主题：不透明静态底图，零抓屏开销。
+                staticBackdrop = _glassLight ? CreateOpaqueLightBrush() : CreateOpaqueDarkBrush();
+                surfaceOpacity = 1.0;
+            }
+            else
+            {
+                // 磨砂主题：半透明静态底图，零抓屏开销。
+                staticBackdrop = _glassLight ? CreateOpaqueLightBrush() : CreateOpaqueDarkBrush();
+                surfaceOpacity = _glassLight ? 0.94 : 0.86;
+            }
+
             var glass = LiquidGlassSurface.Install(CapsuleHost, new LiquidGlassSurface.LiquidGlassStyle
             {
-                CornerRadius = Config.CornerRadius,
-                // 更窄的折射带、更低的色散：轻微折射，不做金属镜面
-                BezelWidth = 18,
-                Thickness = 30,
-                GlassIor = 1.45,
-                // 0.02 几乎看不见；0.07 才能在边缘看到真实 RGB 分离
-                Dispersion = 0.07,
-                TintAmount = Config.GlassBlurStrength,
-                TintTop = Color.FromRgb(10, 11, 14),
-                TintBottom = Color.FromRgb(27, 31, 38),
-                CaptureMargin = 50,
-                // 兼容模式同样做实时折射，只把窗口留在抓屏范围内，截图/录屏可见；
-                // 内部合成方式与常规模式完全一致（不透明的采样玻璃），
-                // 被窗口挡住的背景由采样遮罩的纵向插值重建。
-                UseScreenBackdrop = true,
-                ExcludeFromCapture = !recordable,
-                TransparentInterior = false,
-                SurfaceOpacity = 1.0,
-                // 固定光源更克制；跟随鼠标的大面积游动高光会显得"油腻"
-                LightFollowsCursor = false,
-                // 抓屏在 UI 线程执行，是逐帧动画里最重的一步；玻璃只是背景模糊，
-                // 24fps 采样肉眼无差别，抓屏面积也一并收窄，给形变动画腾出 CPU。
-                FramesPerSecond = 24,
+                CornerRadius = GlassHost.ResolveCornerRadius(CapsuleHost) ?? Config.CornerRadius * Config.GlobalScale,
+                // 折射 / 色散 / 模糊 / 边缘厚度 / Fresnel 全部来自材质参数（默认 = 视频标定值）。
+                RimWidth = spec.EdgeThickness,
+                Refraction = spec.Refraction,
+                Dispersion = spec.Dispersion,
+                BlurRadius = spec.BlurRadius,
+                Fresnel = spec.Fresnel,
+                AutoTint = capture,
+                // 不做抓屏时没有 busyness 读数，取视频区间的下限（浅 6% / 深 16%）。
+                FixedTintAmount = darkGlass
+                    ? LiquidGlassMaterial.TintDarkMin
+                    : LiquidGlassMaterial.TintLightMin,
+                // 染色程度（设置页滑杆）：保持液态玻璃的折射/模糊/边缘光，把玻璃向黑色压暗，最大 85% 黑。
+                // 抓屏与兼容 / 纯黑 / 磨砂的静态底图都走同一着色器，因此全部生效。
+                // Clear（清透）材质按材质系数减弱染色。
+                Darken = spec.EffectiveTint,
+                AutoInk = capture,
+                DarkGlass = darkGlass,
+                SurfaceOpacity = surfaceOpacity,
+                StaticBackdrop = staticBackdrop,
+                // 折射最大位移约 1.1×44≈48px + 模糊采样，余量给足。
+                CaptureMargin = 72,
+                AddOuterShadow = true,
+                // 常规模式：抓屏里绝不允许出现岛自身（自采样会抹掉折射）
+                ExcludeFromCapture = !compat,
+                UseScreenBackdrop = capture,
+                // 性能档位决定采样帧率（高性能 24 / 均衡 16）；不抓屏时帧率无意义，给最小值占位。
+                FramesPerSecond = Math.Max(1, spec.Tuning.FramesPerSecond),
             });
 
-            // 光源固定在正上方：镜面高光落在上缘，形成一条窄弧，
-            // 而不是默认光源方位（右缘）那条横向硬光斑。
-            glass.Update(effect => effect.LightAngle = -Math.PI / 2);
+            glass.ReadingChanged += OnGlassReadingChanged;
             return glass;
+        }
+
+        /// <summary>当前生效的玻璃性能档位键（性能档位 + 动画档位上限）：落档变化时需要重装玻璃层。</summary>
+        private string GlassProfileKey()
+            => GlassPerformanceModes.Normalize(Config.Glass.PerformanceMode) + "|" + _quality.Level;
+
+        /// <summary>
+        /// 把当前材质参数即时下发到已安装的玻璃层（不重建）：
+        /// 折射 / 色散 / 模糊 / 边缘厚度 / Fresnel / 染色 都是同一着色器常量，改完下一帧生效。
+        /// 注意：是否抓屏（性能档位落档）变化不走这里，由 ApplyTheme 重装玻璃层。
+        /// </summary>
+        private void ApplyGlassMaterial()
+        {
+            if (_glass == null)
+            {
+                return;
+            }
+
+            GlassMaterialSpec spec = GlassHost.Resolve(CapsuleHost, Config.Glass, _quality.Level);
+            _glassDirty = true;
+            _glass.Update(effect =>
+            {
+                effect.RimWidth = spec.EdgeThickness;
+                effect.Refraction = spec.Refraction;
+                effect.Dispersion = spec.Dispersion;
+                effect.BlurRadius = spec.BlurRadius;
+                effect.Fresnel = spec.Fresnel;
+            });
+            _glass.Darken = spec.EffectiveTint;
+        }
+
+        /// <summary>抓屏模式的深色静态底图（视频深色玻璃下的背景近似）。</summary>
+        private static Brush CreateDarkStaticBrush()
+        {
+            var brush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromRgb(0x2B, 0x30, 0x3D), 0.0),
+                    new GradientStop(Color.FromRgb(0x16, 0x18, 0x22), 0.42),
+                    new GradientStop(Color.FromRgb(0x09, 0x0A, 0x0F), 0.72),
+                    new GradientStop(Color.FromRgb(0x1C, 0x12, 0x16), 1.0),
+                },
+            };
+            brush.Freeze();
+            return brush;
+        }
+
+        /// <summary>浅色静态底图（视频浅色玻璃下的背景近似）。</summary>
+        private static Brush CreateLightStaticBrush()
+        {
+            var brush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromRgb(0xE8, 0xEB, 0xF2), 0.0),
+                    new GradientStop(Color.FromRgb(0xD5, 0xDA, 0xE5), 0.45),
+                    new GradientStop(Color.FromRgb(0xC9, 0xCE, 0xDA), 1.0),
+                },
+            };
+            brush.Freeze();
+            return brush;
+        }
+
+        /// <summary>纯黑主题的不透明深色底图：维持近黑体积感，外加上视频的着色/边缘光/投影。</summary>
+        private static Brush CreateOpaqueDarkBrush()
+        {
+            var brush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromRgb(0x15, 0x18, 0x1E), 0.0),
+                    new GradientStop(Color.FromRgb(0x0A, 0x0C, 0x10), 0.45),
+                    new GradientStop(Color.FromRgb(0x04, 0x05, 0x07), 1.0),
+                },
+            };
+            brush.Freeze();
+            return brush;
+        }
+
+        /// <summary>纯黑主题的不透明浅色底图（系统浅色模式）。</summary>
+        private static Brush CreateOpaqueLightBrush()
+        {
+            var brush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromRgb(0xFA, 0xFA, 0xFC), 0.0),
+                    new GradientStop(Color.FromRgb(0xF2, 0xF3, 0xF6), 0.45),
+                    new GradientStop(Color.FromRgb(0xE9, 0xEA, 0xEE), 1.0),
+                },
+            };
+            brush.Freeze();
+            return brush;
         }
 
         /// <summary>按配置启停监控采样：关闭后不再有任何定时读取，主线程零负担。</summary>
@@ -1467,12 +1609,20 @@ namespace Pynelith.Island.Views
                 _siriGlowTimer?.Stop();
             }
 
+            ApplyBlobTuning();
             UpdateQualityDot();
 
             // 正在形变就按新档位重新起帧，保证下一次动画立刻用上新参数
             if (IsLoaded && (_springRunning || !_morphSpring.IsSettled))
             {
                 EnsureSpring();
+            }
+
+            // 动画档位上限决定 Auto 性能档的落档（Eco → 静态玻璃片）：落档变化必须重装玻璃层。
+            if (IsLoaded && _glass != null
+                && !string.Equals(_glassProfileKey, GlassProfileKey(), StringComparison.Ordinal))
+            {
+                ApplyTheme();
             }
         }
 
@@ -2198,6 +2348,9 @@ namespace Pynelith.Island.Views
             // 不做黑白名单过滤：所有系统通知一律进入岛内展示队列
             _history.Add(item);
             EnqueueMessage(item);
+
+            // 只有命中应用白名单 / 关键词的通知才升级为融球，避免通知太多太吵
+            MaybePublishNotificationBlob(item);
         }
 
         #region 消息展示
@@ -2457,10 +2610,33 @@ namespace Pynelith.Island.Views
                 windowHeight = Math.Max(windowHeight, _notifHeight);
             }
 
+            // 融球舞台：左右对称加宽、只在下方加高，且**始终预留、不随融球开关变化**。
+            // 若这里跟着开关条件增减，窗口宽度一变，居中的胶囊在窗口内的坐标基准就整体
+            // 平移 Δw/2；而融球小球用的是窗口内绝对坐标，来不及同步，开关瞬间小球会先
+            // 出现在旧坐标处（相对新窗口已偏到一侧），再从屏幕左右两侧"飞"回胶囊。
+            // 舞台只是透明区域（IslandRoot 无 Background，不吞点击），恒定预留没有副作用，
+            // 也符合"窗口固定为最大形态尺寸"的既有约定。
+            windowWidth += BlobStageWidth * scale * 2;
+            windowHeight += BlobStageHeight * scale;
+
             // 预留回弹余量：弹簧过冲时胶囊不会撞上窗口边界被裁掉。
             // 窗口本身是透明的，多出的 5% 只扩大一圈不可见区域，不影响观感。
+            double previousWidth = Width;
             Width = windowWidth * BounceHeadroom;
             Height = windowHeight * BounceHeadroom;
+
+            // 兜底：任何让窗口宽度变化的场景（消息面板展开、Siri 启停、缩放调整…）都会让
+            // 居中胶囊在窗口内的 x 平移 Δw/2。融球小球存的是窗口内绝对坐标，这里把当前
+            // 位置与目标一起平移，避免小球从屏幕某一侧"飞"回胶囊。
+            if (!double.IsNaN(previousWidth) && !double.IsNaN(Width))
+            {
+                double shift = (Width - previousWidth) * 0.5;
+                if (Math.Abs(shift) > 0.001 && (_blobActive || BlobLayer.Visibility == Visibility.Visible))
+                {
+                    _blobX.Value += shift;
+                    _blobX.Target += shift;
+                }
+            }
 
             ContentScale.ScaleX = scale;
             ContentScale.ScaleY = scale;
@@ -2493,9 +2669,9 @@ namespace Pynelith.Island.Views
             double idleHeight = Config.CollapsedHeight * scale;
             double mediaWidth = Config.ExpandedWidth * scale;
 
-            // 空闲态宽度取「配置值」与「内容实测宽度」的较大者：
-            // 用户关掉监控/时间后胶囊会自然收窄，新增内容时又不会被裁切。
-            double idleWidth = Math.Max(Config.CollapsedWidth, _idleMinWidth) * scale;
+            // 空闲态宽度完全由「空闲宽度」滑块决定（再乘全局缩放），内容不得把它撑大：
+            // 放不下的段落由 RemeasureIdle 按优先级收起，保证滑块调到多小都能生效。
+            double idleWidth = Config.CollapsedWidth * scale;
 
             // 展开面板宽度上限 = 屏幕宽度 × 0.42（1080p ≈ 800px，2K ≈ 1070px），
             // 同时不小于内容需要的 320。
@@ -2610,15 +2786,21 @@ namespace Pynelith.Island.Views
             _capsuleClip.RadiusX = radius;
             _capsuleClip.RadiusY = radius;
 
-            // 形变录制：把这一帧的位置 / 尺寸 / 圆角直接记下来（位置按胶囊水平居中换算）
+            // 形变录制：把这一帧的位置 / 尺寸 / 圆角直接记下来（位置按胶囊水平居中换算）；
+            // 融球可见时一并记录小球几何，导出 Lottie 会多一个副图层。
             if (_motion.IsRecording)
             {
+                bool hasBlob = BlobBall.Radius > 0.5;
                 _motion.Capture(
                     Math.Max(0, (ActualWidth - width) * 0.5),
                     0,
                     width,
                     height,
-                    radius);
+                    radius,
+                    hasBlob,
+                    BlobBall.Center.X,
+                    BlobBall.Center.Y,
+                    BlobBall.Radius);
             }
 
             // 纯黑 / 磨砂用真正的圆角 Border 绘制底色，描边会沿弧线走，
@@ -2641,8 +2823,8 @@ namespace Pynelith.Island.Views
             // 也必须一起淡出，否则透明区会残留一层灰雾和一圈亮边。
             // Siri 透镜接管时还要整块淡出，否则胶囊本体会露出一个方形底框。
             double shellFade = (1.0 - Math.Clamp(mediaDetail, 0, 1)) * (1 - siriAlpha);
-            CapsuleSheen.Opacity = (0.45 + 0.55 * d01) * shellFade;
-            CapsuleHighlight.Opacity = (0.5 + 0.5 * d01) * shellFade;
+            SetLayerOpacity(CapsuleSheen, (0.45 + 0.55 * d01) * shellFade);
+            SetLayerOpacity(CapsuleHighlight, (0.5 + 0.5 * d01) * shellFade);
             ThemeBackdrop.Opacity = 1 - siriAlpha;
             if (_glass != null)
             {
@@ -2683,7 +2865,7 @@ namespace Pynelith.Island.Views
             compactAlpha *= baseAlpha;
             detailAlpha *= baseAlpha;
 
-            NotificationLayer.Opacity = notificationAlpha * (1 - siriAlpha);
+            SetLayerOpacity(NotificationLayer, notificationAlpha * (1 - siriAlpha));
             // 消息展示期间接收点击：点一下即收起（不再"点了没反应"）
             NotificationLayer.IsHitTestVisible = notificationAlpha > 0.5 && siriAlpha < 0.5;
 
@@ -2700,18 +2882,18 @@ namespace Pynelith.Island.Views
             SiriLensScale.ScaleX = lensScale;
             SiriLensScale.ScaleY = lensScale;
 
-            IdleView.Opacity = idleAlpha;
+            SetLayerOpacity(IdleView, idleAlpha);
             IdleView.IsHitTestVisible = idleAlpha > 0.5;
             IdleScale.ScaleX = 1 + 0.08 * pc;
             IdleScale.ScaleY = 1 + 0.08 * pc;
 
-            IdleDetailLayer.Opacity = idleDetailAlpha;
+            SetLayerOpacity(IdleDetailLayer, idleDetailAlpha);
             IdleDetailLayer.IsHitTestVisible = idleDetailAlpha > 0.5;
 
-            CompactLayer.Opacity = compactAlpha;
+            SetLayerOpacity(CompactLayer, compactAlpha);
             CompactLayer.IsHitTestVisible = compactAlpha > 0.5;
 
-            DetailLayer.Opacity = detailAlpha;
+            SetLayerOpacity(DetailLayer, detailAlpha);
             DetailLayer.IsHitTestVisible = detailAlpha > 0.5;
 
             // 播放控件只在媒体紧凑态出现：待机时淡出且不参与命中测试，
@@ -2720,13 +2902,24 @@ namespace Pynelith.Island.Views
             double controlsAlpha = Math.Clamp(pc * 1.8 - 0.25, 0, 1)
                 * Math.Clamp(1 - mediaDetail * 1.6, 0, 1)
                 * baseAlpha;
-            PlaybackControls.Opacity = controlsAlpha;
+            SetLayerOpacity(PlaybackControls, controlsAlpha);
             PlaybackControls.IsHitTestVisible = controlsAlpha > 0.5;
 
             ApplyGlassShape(width, height);
 
             // 插件卡片左右滑动的位移 / 透明随滑动弹簧逐帧刷新
             ApplyPluginSlideVisual();
+        }
+
+        /// <summary>
+        /// 透明层的"淡出即折叠"：透明度归零时整层退出布局与绘制。
+        /// 形变期间 ContentHost 的宽高每帧都在变，若六层内容一直保持可见，
+        /// 光是不可见文字与封面的重新测量 / 排版就会吃掉大半个帧预算 —— 展开看起来就一顿一顿。
+        /// </summary>
+        private static void SetLayerOpacity(FrameworkElement layer, double opacity)
+        {
+            layer.Opacity = opacity;
+            layer.Visibility = opacity > 0.002 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         /// <summary>
@@ -2742,26 +2935,20 @@ namespace Pynelith.Island.Views
                 return;
             }
 
-            // 玻璃形状必须逐帧跟随胶囊：着色器里的背景是 1:1 的真实桌面像素（不做模糊），
-            // 只要形状比背景早几帧更新，边缘就会以低帧率阶梯式跳动，看起来就是"玻璃卡"。
-            // 因此这里不再做帧节流，只用下面的变化阈值挡掉肉眼不可见的微小抖动。
-            // 配置参数（染色浓度、圆角）变化时强制重推一次。
+            // 三种主题共用同一份视频六层材质：折射、色散、着色、边缘光全部由材质着色器负责，
+            // 这里只跟随胶囊形状推圆角（边宽固定 44px、偏移 1.1 倍等参数由材质默认值给出）。
             bool force = _glassDirty;
 
             double shortSide = Math.Min(width, height);
-            double radius = Math.Min(Config.CornerRadius * Config.GlobalScale, shortSide * 0.5);
-            double bezel = Math.Min(22 * Config.GlobalScale, shortSide * 0.26);
-
-            // 仅媒体展开态启用「上半黑玻璃 / 下半全透明」分区，随展开进度淡入。
-            // 空闲展开（大时钟）与紧凑态的形态进度为 0，保持原样。
-            double split = Math.Clamp(_detailSpring.Value, 0, 1)
-                * Math.Clamp(_morphSpring.Value, 0, 1);
+            // 圆角优先取胶囊上的 GlassHost 附加属性（就地覆盖），未设置时回落配置值。
+            double radius = GlassHost.ResolveCornerRadius(CapsuleHost)
+                ?? Config.CornerRadius * Config.GlobalScale;
+            radius = Math.Min(radius, shortSide * 0.5);
 
             if (!force
                 && Math.Abs(width - _lastGlassWidth) < 2.5
                 && Math.Abs(height - _lastGlassHeight) < 2.5
                 && Math.Abs(radius - _lastGlassRadius) < 0.1
-                && Math.Abs(split - _lastGlassSplit) < 0.01
                 && _lastGlassWidth > 0)
             {
                 return;
@@ -2771,16 +2958,10 @@ namespace Pynelith.Island.Views
             _lastGlassWidth = width;
             _lastGlassHeight = height;
             _lastGlassRadius = radius;
-            _lastGlassSplit = split;
 
-            // 两种模式共用同一组光学参数：折射、色散、染色与表面不透明度逐项一致
             _glass.Update(effect =>
             {
                 effect.CornerRadius = radius;
-                effect.BezelWidth = bezel;
-                effect.Thickness = bezel * 1.35;
-                effect.TintAmount = Config.GlassBlurStrength;
-                effect.PanelSplit = split;
             });
         }
 
@@ -2815,6 +2996,7 @@ namespace Pynelith.Island.Views
             }
 
             _detail = detail;
+            ApplyReactiveWaveform();
 
             if (detail)
             {
@@ -2856,9 +3038,25 @@ namespace Pynelith.Island.Views
                 // 逐帧按全分辨率跑像素着色器是卡顿主因，缓存后逐帧着色面积降到约三分之一。
                 _glass?.SetFastMode(true);
 
+                // 形变期间关掉高光弧线的模糊：分层窗口是软件光栅化，
+                // 两条弧线的几何每帧都在变，逐帧对整块胶囊区域做高斯模糊是展开动画里最贵的一笔固定开销。
+                // 运动中单帧的模糊肉眼几乎看不出差别，落位后再恢复。
+                SetHighlightBlur(false);
+
                 // Rendering 只在有画面需要合成时触发；主动失效一次，保证动画第一帧必定到来
                 InvalidateVisual();
             }
+        }
+
+        /// <summary>切换胶囊轮廓高光的两条弧线是否启用高斯模糊（仅静止态需要）。</summary>
+        private void SetHighlightBlur(bool enabled)
+        {
+            TopArcPath.Effect = enabled
+                ? new BlurEffect { Radius = 3.2, KernelType = KernelType.Gaussian }
+                : null;
+            HighlightPath.Effect = enabled
+                ? new BlurEffect { Radius = 0.9, KernelType = KernelType.Gaussian }
+                : null;
         }
 
         private void StopSpring()
@@ -2870,10 +3068,13 @@ namespace Pynelith.Island.Views
 
             _springRunning = false;
             CompositionTarget.Rendering -= OnRenderingFrame;
-            _glass?.SetFrameRate(10);
+            _glass?.SetFrameRate(8);
 
             // 动画结束后恢复全分辨率玻璃，静止画面重新变得锐利
             _glass?.SetFastMode(false);
+
+            // 静止态恢复轮廓高光的柔化
+            SetHighlightBlur(true);
 
             // 让动画结束后的下一次 ApplyMorph 一定把最终形状推给玻璃层
             _lastGlassWidth = -1;
@@ -3301,6 +3502,103 @@ namespace Pynelith.Island.Views
 
             // 律动条只在播放时保持全亮
             DetailWaveform.Opacity = _media.IsPlaying ? 1 : 0.4;
+
+            // 展开面板可见且正在播放时才真正去采系统输出，收起后立刻释放采集设备
+            ApplyReactiveWaveform();
+        }
+
+        /// <summary>
+        /// 按"配置开启 + 正在播放 + 展开面板可见"收敛律动条采样状态。
+        /// 每 20ms 会被 SyncModeGlyphs 调一次，因此这里只做两次布尔比较，状态没变直接返回。
+        /// </summary>
+        private void ApplyReactiveWaveform()
+        {
+            bool want = Config.ReactiveWaveform && _media.IsPlaying && _detail;
+            if (want == (_audioLevels != null))
+            {
+                return;
+            }
+
+            if (want)
+            {
+                StartReactiveWaveform();
+            }
+            else
+            {
+                StopReactiveWaveform();
+            }
+        }
+
+        /// <summary>开始监听系统输出。采集失败（无声卡 / 设备被独占）时静默退回静态律动条。</summary>
+        private void StartReactiveWaveform()
+        {
+            try
+            {
+                _audioLevels = new AudioLevelMonitor();
+                _audioLevels.Start();
+            }
+            catch (Exception)
+            {
+                _audioLevels?.Dispose();
+                _audioLevels = null;
+                return;
+            }
+
+            if (_waveTimer == null)
+            {
+                // 50fps：竖条幅度变大后 30fps 会看出台阶，50fps 的鼓点更跟手
+                _waveTimer = new DispatcherTimer(DispatcherPriority.Normal)
+                {
+                    Interval = TimeSpan.FromMilliseconds(20),
+                };
+                _waveTimer.Tick += (_, _) => Guarded(TickWaveform);
+            }
+
+            _waveTimer.Start();
+        }
+
+        /// <summary>停止监听、释放采集设备，竖条回到静态高度。</summary>
+        private void StopReactiveWaveform()
+        {
+            _waveTimer?.Stop();
+            _audioLevels?.Dispose();
+            _audioLevels = null;
+            ResetWaveformBars();
+        }
+
+        private const double WaveformCenterY = 9;
+        private const double WaveformMinHeight = 3;
+        private const double WaveformMaxHeight = 18;
+
+        private void TickWaveform()
+        {
+            var monitor = _audioLevels;
+            if (monitor == null)
+            {
+                return;
+            }
+
+            float[] levels = monitor.Levels;
+            SetWaveBarHeight(WaveBar0, WaveformMinHeight + levels[0] * (WaveformMaxHeight - WaveformMinHeight));
+            SetWaveBarHeight(WaveBar1, WaveformMinHeight + levels[1] * (WaveformMaxHeight - WaveformMinHeight));
+            SetWaveBarHeight(WaveBar2, WaveformMinHeight + levels[2] * (WaveformMaxHeight - WaveformMinHeight));
+            SetWaveBarHeight(WaveBar3, WaveformMinHeight + levels[3] * (WaveformMaxHeight - WaveformMinHeight));
+        }
+
+        /// <summary>改变竖条高度并保持以画布中线为轴上下对称伸缩。</summary>
+        private static void SetWaveBarHeight(FrameworkElement bar, double height)
+        {
+            bar.Height = height;
+            Canvas.SetTop(bar, WaveformCenterY - height / 2);
+        }
+
+        /// <summary>恢复 XAML 里的静态高度（暂停、收起面板、关闭开关时调用）。</summary>
+        private void ResetWaveformBars()
+        {
+            SetWaveBarHeight(WaveBar0, 9);
+            SetWaveBarHeight(WaveBar1, 17);
+            SetWaveBarHeight(WaveBar2, 6);
+            SetWaveBarHeight(WaveBar3, 13);
         }
 
         private void OnTrackChanged()
@@ -4177,17 +4475,17 @@ namespace Pynelith.Island.Views
             RemeasureIdle();
         }
 
-        /// <summary>按用户开关决定空闲态各段的显隐，分隔线只在两侧都有内容时出现。</summary>
+        /// <summary>按用户开关与当前宽度决定空闲态各段的显隐，分隔线只在两侧都有内容时出现。</summary>
         private void ApplyIdleVisibility()
         {
             bool clock = Config.ShowClock;
-            bool hint = Config.ShowIdleHint;
-            bool metrics = Config.ShowSystemMetrics;
+            bool hint = Config.ShowIdleHint && _idleFitHint;
+            bool metrics = Config.ShowSystemMetrics && _idleFitMetrics;
 
             IdleTime.Visibility = VisibleIf(clock);
             IdleHint.Visibility = VisibleIf(hint);
             IdleMetrics.Visibility = VisibleIf(metrics);
-            IdleDetailMetrics.Visibility = VisibleIf(metrics);
+            IdleDetailMetrics.Visibility = VisibleIf(Config.ShowSystemMetrics);
 
             IdleClockDivider.Visibility = VisibleIf(clock && hint);
             IdleMetricsDivider.Visibility = VisibleIf(metrics && (clock || hint));
@@ -4196,34 +4494,57 @@ namespace Pynelith.Island.Views
         private static Visibility VisibleIf(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
         /// <summary>
-        /// 实测空闲态内容宽度并同步胶囊尺寸：用户增减显示项后胶囊自动收缩/伸展，
-        /// 永远不会出现文字被裁切或留白过多。
+        /// 空闲态内容自适应：胶囊宽度已由「空闲宽度」滑块硬性决定，
+        /// 这里只在放不下时按优先级收起内容（监控 → 待机文字，时间始终保留），
+        /// 避免窄胶囊把文字硬裁在圆角上。测量使用设计坐标，与滑块单位一致。
         /// </summary>
         private void RemeasureIdle()
         {
+            double available = Math.Max(0, Config.CollapsedWidth);
+
+            bool fitHint = Config.ShowIdleHint;
+            bool fitMetrics = Config.ShowSystemMetrics;
+
+            if (MeasureIdleWidth(fitHint, fitMetrics) > available)
+            {
+                fitMetrics = false;
+            }
+
+            if (MeasureIdleWidth(fitHint, fitMetrics) > available)
+            {
+                fitHint = false;
+            }
+
+            if (fitHint == _idleFitHint && fitMetrics == _idleFitMetrics)
+            {
+                return;
+            }
+
+            _idleFitHint = fitHint;
+            _idleFitMetrics = fitMetrics;
+            ApplyIdleVisibility();
+        }
+
+        /// <summary>
+        /// 按给定显隐临时测量一次空闲行宽度（含左右内边距），用于判断是否放得下。
+        /// 媒体态下 IdleView 是折叠的，测量期间临时恢复可见，测完还原。
+        /// </summary>
+        private double MeasureIdleWidth(bool hint, bool metrics)
+        {
+            Visibility idleVisibility = IdleView.Visibility;
+            IdleView.Visibility = Visibility.Visible;
+
+            IdleHint.Visibility = VisibleIf(Config.ShowIdleHint && hint);
+            IdleMetrics.Visibility = VisibleIf(Config.ShowSystemMetrics && metrics);
+            IdleClockDivider.Visibility = VisibleIf(Config.ShowClock && Config.ShowIdleHint && hint);
+            IdleMetricsDivider.Visibility = VisibleIf(
+                Config.ShowSystemMetrics && metrics && (Config.ShowClock || (Config.ShowIdleHint && hint)));
+
             IdleView.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            double measured = IdleView.DesiredSize.Width + 16;
+            double width = IdleView.DesiredSize.Width + 16;
 
-            if (Math.Abs(measured - _idleMinWidth) < 0.5)
-            {
-                return;
-            }
-
-            _idleMinWidth = measured;
-
-            if (_springRunning)
-            {
-                // 动画期间交给弹簧逐帧应用，避免与形变互相打断
-                return;
-            }
-
-            ApplyWindowSize();
-            ApplyMorph(_morphSpring.Value);
-
-            if (!_dragging)
-            {
-                Reposition();
-            }
+            IdleView.Visibility = idleVisibility;
+            return width;
         }
 
         #endregion
@@ -4231,6 +4552,9 @@ namespace Pynelith.Island.Views
         protected override void OnClosed(EventArgs e)
         {
             StopSpring();
+
+            // 融球检测器与定时器一并收尾，避免退出后回调已关闭的窗口
+            DisposeBlob();
 
             // 悬停 / 设置窗口都要显式收尾：否则退出后定时器仍可能回调已关闭的窗口，
             // 在后台抛出异常，留下"退出时闪一下错误"的体感。
@@ -4245,6 +4569,10 @@ namespace Pynelith.Island.Views
             _lyricTimer.Stop();
             _topmostTimer.Stop();
             _messageHoldTimer.Stop();
+
+            // 律动条采集设备必须显式释放，否则退出后仍占着 WASAPI 回环
+            StopReactiveWaveform();
+            _waveTimer = null;
 
             _service.Changed -= OnConfigChanged;
             _media.StateChanged -= OnMediaStateChanged;

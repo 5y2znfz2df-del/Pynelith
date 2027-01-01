@@ -55,6 +55,21 @@ namespace Pynelith.Island.Configuration
             SaveNow();
         }
 
+        /// <summary>
+        /// 用导入的配置整体替换当前配置：逐项拷贝到唯一实例（订阅者不断线），立即落盘并通知一次。
+        /// </summary>
+        public void Replace(IslandConfig imported)
+        {
+            if (imported == null)
+            {
+                return;
+            }
+
+            Config.CopyFrom(imported);
+            SaveNow();
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+
         /// <summary>立即落盘（关闭设置窗口 / 退出时调用）。</summary>
         public void SaveNow()
         {

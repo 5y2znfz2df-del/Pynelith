@@ -7,9 +7,11 @@ using System.Windows.Media.Media3D;
 namespace Pynelith.Glass.Effects
 {
     /// <summary>
-    /// 真正的液态玻璃 ShaderEffect —— 1:1 移植自 liquid-glass-rs 的 LIQUID_SKSL：
-    /// 背景**不模糊**，圆角矩形边缘按 bezel 曲率做真实折射（含色散），
-    /// 叠加竖向渐变染色、边缘镜面高光与 1.8px 轮廓。
+    /// 液态玻璃 ShaderEffect —— 六层材质（投影由 WPF 层负责，其余五层在 LiquidGlass.fx）。
+    /// 默认参数逐项对应视频《我复刻了真正的液态玻璃！》/@myna/liquidglass：
+    /// 浅色着色白 6%–22%、模糊 2px、饱和度 180%、亮度 1.06；
+    /// 深色着色 rgb(20 20 24) 16%–38%、饱和度 160%、亮度 0.8；
+    /// 折射边宽 44px、边缘偏移 1.1 倍边宽、色散 ±15%。
     /// </summary>
     public sealed class LiquidGlassEffect : ShaderEffect
     {
@@ -27,19 +29,25 @@ namespace Pynelith.Glass.Effects
 
         private static readonly DependencyProperty ShapeProperty =
             DependencyProperty.Register(nameof(Shape), typeof(Point4D), typeof(LiquidGlassEffect),
-                new UIPropertyMetadata(new Point4D(46, 26, 34, 1.42), PixelShaderConstantCallback(2)));
+                new UIPropertyMetadata(new Point4D(46, 44, 0, 0), PixelShaderConstantCallback(2)));
 
-        private static readonly DependencyProperty OpticsProperty =
-            DependencyProperty.Register(nameof(Optics), typeof(Point4D), typeof(LiquidGlassEffect),
-                new UIPropertyMetadata(new Point4D(0.05, 0, 0.70, 0), PixelShaderConstantCallback(3)));
+        private static readonly DependencyProperty LensProperty =
+            DependencyProperty.Register(nameof(Lens), typeof(Point4D), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(
+                    new Point4D(LiquidGlassMaterial.Refraction, LiquidGlassMaterial.Falloff,
+                        LiquidGlassMaterial.Magnify, LiquidGlassMaterial.Dispersion),
+                    PixelShaderConstantCallback(3)));
 
-        private static readonly DependencyProperty TintTopProperty =
-            DependencyProperty.Register(nameof(TintTop), typeof(Color), typeof(LiquidGlassEffect),
-                new UIPropertyMetadata(Color.FromRgb(5, 6, 8), PixelShaderConstantCallback(4)));
+        private static readonly DependencyProperty FilterProperty =
+            DependencyProperty.Register(nameof(Filter), typeof(Point4D), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(
+                    new Point4D(LiquidGlassMaterial.Blur, LiquidGlassMaterial.LightSaturate,
+                        LiquidGlassMaterial.LightBrightness, LiquidGlassMaterial.TintLightMin),
+                    PixelShaderConstantCallback(4)));
 
-        private static readonly DependencyProperty TintBottomProperty =
-            DependencyProperty.Register(nameof(TintBottom), typeof(Color), typeof(LiquidGlassEffect),
-                new UIPropertyMetadata(Color.FromRgb(24, 28, 36), PixelShaderConstantCallback(5)));
+        private static readonly DependencyProperty TintColorProperty =
+            DependencyProperty.Register(nameof(TintColor), typeof(Color), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(LiquidGlassMaterial.TintLightColor, PixelShaderConstantCallback(5)));
 
         private static readonly DependencyProperty BackdropSizeProperty =
             DependencyProperty.Register(nameof(BackdropSize), typeof(Point), typeof(LiquidGlassEffect),
@@ -49,68 +57,84 @@ namespace Pynelith.Glass.Effects
             DependencyProperty.Register(nameof(BackdropOffset), typeof(Point), typeof(LiquidGlassEffect),
                 new UIPropertyMetadata(new Point(120, 120), PixelShaderConstantCallback(7)));
 
-        private static readonly DependencyProperty CompositeProperty =
-            DependencyProperty.Register(nameof(Composite), typeof(Point4D), typeof(LiquidGlassEffect),
-                new UIPropertyMetadata(new Point4D(0, 0, 0, 0), PixelShaderConstantCallback(8)));
+        private static readonly DependencyProperty RimProperty =
+            DependencyProperty.Register(nameof(Rim), typeof(Point4D), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(
+                    new Point4D(LiquidGlassMaterial.RimLightALight, LiquidGlassMaterial.RimLightBLight,
+                        LiquidGlassMaterial.InnerGlowFactor * LiquidGlassMaterial.RimLightALight, 0),
+                    PixelShaderConstantCallback(8)));
+
+        private static readonly DependencyProperty ExtraProperty =
+            DependencyProperty.Register(nameof(Extra), typeof(Point4D), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(new Point4D(1, 1, 0, 0), PixelShaderConstantCallback(9)));
+
+        private static readonly DependencyProperty DarkenProperty =
+            DependencyProperty.Register(nameof(Darken), typeof(Point4D), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(new Point4D(0, 0, 0, 0), PixelShaderConstantCallback(10)));
+
+        private static readonly DependencyProperty EdgeProperty =
+            DependencyProperty.Register(nameof(Edge), typeof(Point4D), typeof(LiquidGlassEffect),
+                new UIPropertyMetadata(new Point4D(0, 0, 0, 0), PixelShaderConstantCallback(11)));
 
         #endregion
 
-        #region 语义化参数
+        #region 语义化参数（由 LiquidGlassSurface 在同步几何时推入）
 
         /// <summary>圆角半径（DIP）。</summary>
         public double CornerRadius { get; set; } = 46;
 
-        /// <summary>边缘折射带宽度（DIP）。</summary>
-        public double BezelWidth { get; set; } = 26;
+        /// <summary>边缘折射带宽度（DIP），视频推荐 44px（超出短边一半时按半短边截断）。</summary>
+        public double RimWidth { get; set; } = LiquidGlassMaterial.Rim;
 
-        /// <summary>玻璃厚度（DIP），决定折射位移量。</summary>
-        public double Thickness { get; set; } = 34;
+        /// <summary>边缘偏移倍数（相对边宽），视频推荐 1.1。</summary>
+        public double Refraction { get; set; } = LiquidGlassMaterial.Refraction;
 
-        /// <summary>折射率，默认 1.42。</summary>
-        public double GlassIor { get; set; } = 1.42;
+        /// <summary>折射衰减指数。</summary>
+        public double Falloff { get; set; } = LiquidGlassMaterial.Falloff;
 
-        /// <summary>RGB 色散。</summary>
-        public double Dispersion { get; set; } = 0.05;
+        /// <summary>中心放大比例。</summary>
+        public double Magnify { get; set; } = LiquidGlassMaterial.Magnify;
 
-        /// <summary>光源方位角（弧度），通常跟光标相对玻璃中心的方位。</summary>
-        public double LightAngle { get; set; }
+        /// <summary>RGB 色散 ±15%。</summary>
+        public double Dispersion { get; set; } = LiquidGlassMaterial.Dispersion;
 
-        /// <summary>染色强度，黑玻璃约 0.70。</summary>
-        public double TintAmount { get; set; } = 0.70;
+        /// <summary>背景模糊半径（DIP），视频推荐 2px。</summary>
+        public double BlurRadius { get; set; } = LiquidGlassMaterial.Blur;
 
-        /// <summary>
-        /// 表面整体不透明度 0..1。采样模式保持 1；
-        /// 不做屏幕采样（录屏兼容）时可降低，让桌面透出来。
-        /// </summary>
+        /// <summary>背景饱和度：浅色 1.8 / 深色 1.6。</summary>
+        public double Saturate { get; set; } = LiquidGlassMaterial.LightSaturate;
+
+        /// <summary>背景亮度：浅色 1.06 / 深色 0.8。</summary>
+        public double Brightness { get; set; } = LiquidGlassMaterial.LightBrightness;
+
+        /// <summary>着色透明度 0..1（浅色 0.06–0.22 / 深色 0.16–0.38，由 busyness 自动给出）。</summary>
+        public double TintAmount { get; set; } = LiquidGlassMaterial.TintLightMin;
+
+        /// <summary>着色颜色：浅色白 / 深色 rgb(20 20 24)。</summary>
+        public Color TintColor { get; set; } = LiquidGlassMaterial.TintLightColor;
+
+        /// <summary>左上边缘光亮线透明度（浅色 1 / 深色 0.8）。</summary>
+        public double RimLightA { get; set; } = LiquidGlassMaterial.RimLightALight;
+
+        /// <summary>右下边缘光亮线透明度（浅色 0.55 / 深色 0.32）。</summary>
+        public double RimLightB { get; set; } = LiquidGlassMaterial.RimLightBLight;
+
+        /// <summary>左上内发光透明度（= 0.3 × RimLightA）。</summary>
+        public double InnerGlow { get; set; } = LiquidGlassMaterial.InnerGlowFactor * LiquidGlassMaterial.RimLightALight;
+
+        /// <summary>表面整体不透明度 0..1（常规 1；兼容/免抓屏主题可略低让桌面透出）。</summary>
         public double SurfaceOpacity { get; set; } = 1.0;
 
         /// <summary>
-        /// 内部染色权重 0..1。0（默认）= 内部由采样到的背景完全不透明覆盖；
-        /// 1 = 内部只输出染色 alpha，真实桌面由窗口自身透出（录屏兼容模式），
-        /// 边缘折射带仍保持不透明，合成结果与 0 时一致。
+        /// 染色程度叠加的黑色比例 0..0.85：在保留折射、模糊、内发光、边缘亮线的前提下把玻璃压黑。
+        /// 由宿主的「染色程度」滑杆映射：0 = 不染色，1 = 最大 85% 黑。
         /// </summary>
-        public double InteriorTintWeight { get; set; }
+        public double Darken { get; set; }
 
         /// <summary>
-        /// 展开面板的分区强度 0..1：0 = 关闭（与普通玻璃一致）；
-        /// 1 = 上半为黑色玻璃、下半完全透明，边缘折射带保持不变。
-        /// 由宿主按展开进度平滑推入，收起时自然回到 0。
+        /// 边缘 Fresnel 高光强度 0..1：越贴近轮廓越亮、迎光侧（左上）更强。默认 0（关闭，保持视频原版材质）。
         /// </summary>
-        public double PanelSplit { get; set; }
-
-        /// <summary>渐变染色上端（近黑）。</summary>
-        public Color TintTop
-        {
-            get => (Color)GetValue(TintTopProperty);
-            set => SetValue(TintTopProperty, value);
-        }
-
-        /// <summary>渐变染色下端（偏蓝灰）。</summary>
-        public Color TintBottom
-        {
-            get => (Color)GetValue(TintBottomProperty);
-            set => SetValue(TintBottomProperty, value);
-        }
+        public double Fresnel { get; set; }
 
         /// <summary>抓屏图像尺寸（物理像素）。</summary>
         public Point BackdropSize
@@ -141,8 +165,13 @@ namespace Pynelith.Glass.Effects
         private Point Resolution { get => (Point)GetValue(ResolutionProperty); set => SetValue(ResolutionProperty, value); }
         private Point Center { get => (Point)GetValue(CenterProperty); set => SetValue(CenterProperty, value); }
         private Point4D Shape { get => (Point4D)GetValue(ShapeProperty); set => SetValue(ShapeProperty, value); }
-        private Point4D Optics { get => (Point4D)GetValue(OpticsProperty); set => SetValue(OpticsProperty, value); }
-        private Point4D Composite { get => (Point4D)GetValue(CompositeProperty); set => SetValue(CompositeProperty, value); }
+        private Point4D Lens { get => (Point4D)GetValue(LensProperty); set => SetValue(LensProperty, value); }
+        private Point4D Filter { get => (Point4D)GetValue(FilterProperty); set => SetValue(FilterProperty, value); }
+        private Color TintColorValue { get => (Color)GetValue(TintColorProperty); set => SetValue(TintColorProperty, value); }
+        private Point4D Rim { get => (Point4D)GetValue(RimProperty); set => SetValue(RimProperty, value); }
+        private Point4D Extra { get => (Point4D)GetValue(ExtraProperty); set => SetValue(ExtraProperty, value); }
+        private Point4D DarkenValue { get => (Point4D)GetValue(DarkenProperty); set => SetValue(DarkenProperty, value); }
+        private Point4D Edge { get => (Point4D)GetValue(EdgeProperty); set => SetValue(EdgeProperty, value); }
 
         public LiquidGlassEffect()
         {
@@ -153,12 +182,15 @@ namespace Pynelith.Glass.Effects
             UpdateShaderValue(ResolutionProperty);
             UpdateShaderValue(CenterProperty);
             UpdateShaderValue(ShapeProperty);
-            UpdateShaderValue(OpticsProperty);
-            UpdateShaderValue(TintTopProperty);
-            UpdateShaderValue(TintBottomProperty);
+            UpdateShaderValue(LensProperty);
+            UpdateShaderValue(FilterProperty);
+            UpdateShaderValue(TintColorProperty);
             UpdateShaderValue(BackdropSizeProperty);
             UpdateShaderValue(BackdropOffsetProperty);
-            UpdateShaderValue(CompositeProperty);
+            UpdateShaderValue(RimProperty);
+            UpdateShaderValue(ExtraProperty);
+            UpdateShaderValue(DarkenProperty);
+            UpdateShaderValue(EdgeProperty);
 
             PushUniforms(428, 248, 1.0);
         }
@@ -176,14 +208,27 @@ namespace Pynelith.Glass.Effects
 
             Resolution = new Point(w, h);
             Center = new Point(w * 0.5, h * 0.5);
-            Shape = new Point4D(CornerRadius * scale, BezelWidth * scale, Thickness * scale, GlassIor);
-            Optics = new Point4D(Dispersion, LightAngle, TintAmount,
-                Math.Clamp(SurfaceOpacity, 0, 1));
-            Composite = new Point4D(
-                Math.Clamp(InteriorTintWeight, 0, 1),
-                Math.Clamp(PanelSplit, 0, 1),
-                0,
+            Shape = new Point4D(CornerRadius * scale, RimWidth * scale, 0, 0);
+            Lens = new Point4D(
+                Math.Max(Refraction, 0),
+                Math.Max(Falloff, 0.001),
+                Math.Max(Magnify, 0),
+                Math.Clamp(Dispersion, 0, 1));
+            Filter = new Point4D(
+                Math.Max(BlurRadius, 0) * scale,
+                Math.Max(Saturate, 0),
+                Math.Max(Brightness, 0),
+                Math.Clamp(TintAmount, 0, 1));
+            TintColorValue = TintColor;
+            Rim = new Point4D(
+                Math.Clamp(RimLightA, 0, 1),
+                Math.Clamp(RimLightB, 0, 1),
+                Math.Clamp(InnerGlow, 0, 1),
                 0);
+            Extra = new Point4D(scale, Math.Clamp(SurfaceOpacity, 0, 1), 0, 0);
+            DarkenValue = new Point4D(
+                Math.Clamp(Darken, 0, LiquidGlassMaterial.DarkenMax), 0, 0, 0);
+            Edge = new Point4D(Math.Clamp(Fresnel, 0, 1), 0, 0, 0);
         }
 
         private static PixelShader LoadShader()

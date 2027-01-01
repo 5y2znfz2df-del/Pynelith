@@ -15,7 +15,7 @@
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)](#快速开始)
 [![License](https://img.shields.io/badge/License-MIT-3DA639)](LICENSE)
-[![Status](https://img.shields.io/badge/status-beta%200.4.1-orange)](#roadmap)
+[![Status](https://img.shields.io/badge/status-beta%200.5.0-orange)](#roadmap)
 
 <img src="docs/preview.png" width="880" alt="Pynelith 预览" />
 
@@ -384,12 +384,11 @@ using Pynelith.Glass.Effects;
 var glass = LiquidGlassSurface.Install(card, new LiquidGlassSurface.LiquidGlassStyle
 {
     CornerRadius = 28,          // 与卡片圆角一致
-    BezelWidth = 18,            // 边缘折射带宽度
-    Thickness = 26,             // 玻璃厚度（影响折射位移）
-    Dispersion = 0.06,          // 色散强度
-    TintAmount = 0.7,
-    LightFollowsCursor = true,  // 高光跟随鼠标
-    ExcludeFromCapture = false, // true：截图与录屏中不可见；false：可见且折射照常
+    // 六层材质默认参数即视频推荐值：边宽 44px、边缘偏移 1.1 倍边宽、色散 ±15%、
+    // 模糊 2px、色彩 180%/1.06（浅）与 160%/0.8（深）、自动着色 6%–22% / 16%–38%。
+    AutoTint = true,            // 着色透明度按背景 busyness 自动调整
+    AutoInk = true,             // 按背景平均亮度 0.47/0.53 滞回切换深浅玻璃与文字墨色
+    ExcludeFromCapture = true,  // true：截图与录屏中不可见；false：可见且用遮罩折射
 });
 
 // 卡片尺寸/圆角由布局决定，玻璃会跟随刷新
@@ -433,6 +432,43 @@ using IGlassSurface backdrop = GlassRenderer.Attach(window, new GlassOptions
 - [x] 多显示器与逐屏 DPI 边界情况
 - [x] 主题跟随系统自动切换深浅配色与图标
 - [x] 玻璃采样移出 UI 线程，彻底消除长帧
+
+## 0.5.0 更新
+
+版本名称：`Pynelithbeta0.5.0`（Liquid Glass 改造的阶段 1–3：地基，默认观感不变）。
+
+- **设计令牌**：新增 `Themes/DesignTokens.xaml`、`GlassTokens.xaml`、`Controls.xaml`
+  并在 `App.xaml` 合并；颜色 / 圆角 / 间距 / 字号 / 控件高度 / 弹簧参数统一引用，设置窗口不再硬编码颜色。
+- **玻璃材质参数化**：`config.json` 新增 `Glass` 段 —— 材质（常规 / 清透）、性能档位、
+  染色、模糊半径、折射强度、色散强度、边缘厚度、Fresnel 高光，全部即时生效；
+  旧字段 `GlassBlurStrength` 自动迁移为 `Glass.Tint`，默认值与视频材质标定值一致。
+- **性能档位**：高性能（抓屏 24fps 完整材质）/ 均衡（16fps、关色散）/ 节能（静态玻璃片）/
+  关闭（普通半透明面板）/ 自动（按显存与动画档位落档）。
+- **着色器**：`LiquidGlass.fx` 新增可选 Fresnel 边缘高光（`c11.x`，默认关闭）。
+- **设置页**：玻璃分组扩充全部参数；偏离默认值的行显示 `↺` 可单项恢复；
+  左侧搜索框过滤当前页并支持空状态；通用 → 配置支持配置导入 / 导出。
+
+## 0.4.3 更新
+
+- **材质回退到 0.4.2**：染色浓度滑杆直连着色器与展开磨砂会令胶囊/展开面板在桌面上发白，
+  已整体撤回。着色透明度回到视频材质的自动区间（浅色 6%–22% / 深色 16%–38%，按背景
+  busyness 自动加厚），模糊保持 2px，展开与折叠共用同一套材质。版本号保持 `beta0.4.3`。
+- **染色程度（兼容模式同样生效）**：设置页 → 外观 → 玻璃 → 染色程度（默认 0）。
+  在保持液态玻璃的折射、模糊、内发光与边缘亮线的前提下把玻璃压向黑色，最大 85% 黑；
+  液态玻璃常规模式与兼容模式 / 纯黑 / 磨砂共用同一着色器，拖动即生效。
+
+## 0.4.2 更新
+
+- **律动条跟随音乐跳动**：展开面板右侧的四根竖条改由实时音频能量驱动 ——
+  WASAPI 回环采集系统输出，1024 点 FFT 拆成四段频带（低频抓鼓点与贝斯，
+  高频补增益），快攻慢放平滑让鼓点弹起、余音缓落。只在「面板可见 + 正在播放」时
+  采样，暂停或收起立即释放采集设备；只采系统输出，不碰麦克风、不落盘。
+  设置页可开关（默认开启）。
+- **幅度与灵敏度上调**：画布 18×12 → 20×18，竖条 2.5 → 3 px，高度区间 2–12 → 3–18，
+  刷新率 30 → 50 fps；映射区间收窄到 −56~−10 dB，中等音量即可撑起大半根竖条。
+- **修复开关融球时小球左右闪现**：融球开启会改变窗口宽度，胶囊居中基准随之外移，
+  而小球用的是窗口内绝对坐标，导致先出现在旧位置再被弹簧拉回。现在融球舞台恒定预留，
+  窗口尺寸不再随开关变化；任何窗口宽度变化都会同步平移小球坐标。
 
 ## 0.4.1 更新
 

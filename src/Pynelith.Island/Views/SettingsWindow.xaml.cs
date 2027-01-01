@@ -26,12 +26,17 @@ namespace Pynelith.Island.Views
     /// </summary>
     public partial class SettingsWindow : Window
     {
-        private static readonly Brush TextPrimary = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-        private static readonly Brush TextSecondary = new SolidColorBrush(Color.FromArgb(0x98, 0x98, 0x98, 0x9F));
-        private static readonly Brush CardBrush = new SolidColorBrush(Color.FromArgb(0xFF, 0x2A, 0x2A, 0x2D));
-        private static readonly Brush DividerBrush = new SolidColorBrush(Color.FromArgb(0xFF, 0x3A, 0x3A, 0x3D));
-        private static readonly Brush FieldBrush = new SolidColorBrush(Color.FromArgb(0xFF, 0x3A, 0x3A, 0x3D));
-        private static readonly Brush AccentBrush = new SolidColorBrush(Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF));
+        // 设计令牌统一来自 Themes/DesignTokens.xaml；未加载到资源时回退到深色基准字面值。
+        private static Brush TextPrimary => ThemeBrush("TextPrimary", Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF));
+        private static Brush TextSecondary => ThemeBrush("TextSecondary", Color.FromArgb(0x9E, 0xEB, 0xEB, 0xF5));
+        private static Brush CardBrush => ThemeBrush("CardBrush", Color.FromArgb(0xFF, 0x1E, 0x1E, 0x23));
+        private static Brush DividerBrush => ThemeBrush("DividerBrush", Color.FromArgb(0xFF, 0x2A, 0x2A, 0x30));
+        private static Brush FieldBrush => ThemeBrush("FieldBrush", Color.FromArgb(0xFF, 0x24, 0x24, 0x29));
+        private static Brush AccentBrush => ThemeBrush("AccentBrush", Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF));
+
+        /// <summary>按令牌键取全局画刷；找不到时用调用方给的基准色兜底（深色主题）。</summary>
+        private static Brush ThemeBrush(string key, Color fallback)
+            => Application.Current?.TryFindResource(key) as Brush ?? new SolidColorBrush(fallback);
 
         private readonly ConfigService _service;
         private readonly LyricsService _lyrics;
@@ -51,6 +56,8 @@ namespace Pynelith.Island.Views
         private readonly Dictionary<string, string> _sideTitles = new Dictionary<string, string>();
         private string _currentPage = string.Empty;
         private bool _loading;
+        private TextBlock? _emptyNotice;
+        private string _searchQuery = string.Empty;
 
         /// <summary>系统当前深浅色模式的显示文本。</summary>
         private string _systemThemeLabel
@@ -86,6 +93,19 @@ namespace Pynelith.Island.Views
 
             BuildSidebar();
             BuildPages();
+
+            // 搜索空状态：过滤当前页后一行都不剩时显示。
+            _emptyNotice = new TextBlock
+            {
+                Text = "没有找到匹配的设置项",
+                Foreground = TextSecondary,
+                FontSize = 13,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 80, 0, 0),
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false,
+            };
 
             _loading = true;
             foreach (Action refresh in _refreshers)
@@ -182,6 +202,7 @@ namespace Pynelith.Island.Views
                 NewEntry("display", "显示内容", "▤", LinearGradient("#30D158", "#248A3D")),
                 NewEntry("size", "尺寸与位置", "⇲", LinearGradient("#64D2FF", "#0A84FF")),
                 NewEntry("notify", "通知与提示", "🔔", LinearGradient("#FF6961", "#FF3B30")),
+                NewEntry("blob", "融球", "◍", LinearGradient("#FFD60A", "#FF9F0A")),
                 NewEntry("music", "音乐", "♫", LinearGradient("#FF6482", "#FF2D55")),
                 NewEntry("plugins", "插件", "◫", LinearGradient("#5E5CE6", "#3634A3")),
                 NewEntry("siri", "Siri", "◉", LinearGradient("#FF9F0A", "#FF6B00")),
@@ -268,7 +289,13 @@ namespace Pynelith.Island.Views
 
             PageHost.Children.Clear();
             PageHost.Children.Add(_pages[key]);
+            if (_emptyNotice != null)
+            {
+                PageHost.Children.Add(_emptyNotice);
+            }
+
             PageTitle.Text = _sideTitles[key];
+            ApplySearchFilter();
         }
 
         #endregion
@@ -282,6 +309,7 @@ namespace Pynelith.Island.Views
             _pages["display"] = BuildDisplayPage();
             _pages["size"] = BuildSizePage();
             _pages["notify"] = BuildNotifyPage();
+            _pages["blob"] = BuildBlobPage();
             _pages["music"] = BuildMusicPage();
             _pages["plugins"] = BuildPluginsPage();
             _pages["siri"] = BuildSiriPage();
@@ -295,10 +323,12 @@ namespace Pynelith.Island.Views
             AddSegmented(island, "动画帧率",
                 new[] { ("120", "120 fps"), ("60", "60 fps"), ("30", "30 fps"), ("0", "关闭") },
                 () => Config.AnimationFps.ToString(),
-                v => Config.AnimationFps = int.TryParse(v, out int fps) ? fps : 120);
+                v => Config.AnimationFps = int.TryParse(v, out int fps) ? fps : 120,
+                resetTo: "120");
             AddSegmented(island, "动画档位", AnimationQualityModes.All,
                 () => Config.AnimationQuality,
-                v => Config.AnimationQuality = v);
+                v => Config.AnimationQuality = v,
+                resetTo: AnimationQualityModes.Auto);
             AddStepper(island, "动画时长 (ms)", 0, 800, 20, 0,
                 () => Config.AnimationDurationMs, v => Config.AnimationDurationMs = (int)Math.Round(v));
             AddToggle(island, "悬停自动展开",
@@ -307,7 +337,7 @@ namespace Pynelith.Island.Views
                 () => Config.HideInFullscreen, v => Config.HideInFullscreen = v);
             AddNote(island, "档位说明",
                 "极致质感 = 8ms 子步的完整多通道弹簧（默认）；平衡 = 16ms 子步，气泡 / 透镜等次要形变走缓动；"
-                + "省电 = 关闭子步积分，全部改为指数缓动，帧率上限 30，适合 MX330 这类弱 GPU。");
+                + "省电 = 关闭子步积分，全部改为指数缓动，玻璃采样降到 12fps，帧率上限仍是 60（低于 60 的展开动画会明显一顿一顿）。");
             AddNote(island, "自动降级",
                 "选「自动」时按显卡显存决定起始档位，并在动画过程中检测实际帧耗时：连续慢帧自动降一档，"
                 + "长时间余量充足才回弹。降级时岛上会亮一颗极小的橙点，不弹通知。");
@@ -340,8 +370,80 @@ namespace Pynelith.Island.Views
 
             var config = NewGroup(page, "配置");
             AddNote(config, "配置文件", _service.ConfigPath);
+            AddButton(config, "导出配置…", OnExportConfig);
+            AddButton(config, "导入配置…", OnImportConfig);
+            AddDescription(config,
+                "导出把当前全部设置写成一份 JSON（与 config.json 同格式），可备份或带到另一台机器；"
+                + "导入会用文件里的设置覆盖当前全部设置（先二次确认），成功后立即生效并落盘。");
 
             return page;
+        }
+
+        /// <summary>导出当前配置到用户选择的 JSON 文件。</summary>
+        private void OnExportConfig()
+        {
+            var dialog = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "导出 Pynelith 配置",
+                Filter = "JSON 配置 (*.json)|*.json",
+                FileName = "Pynelith-config.json",
+                AddExtension = true,
+                OverwritePrompt = true,
+            };
+
+            if (dialog.ShowDialog(this) != true)
+            {
+                return;
+            }
+
+            try
+            {
+                ConfigStore.Export(Config, dialog.FileName);
+                MessageBox.Show(this, $"配置已导出到：\n{dialog.FileName}", "Pynelith",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"导出失败：{ex.Message}", "Pynelith",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        /// <summary>从用户选择的 JSON 文件导入配置；覆盖前二次确认，失败不覆盖。</summary>
+        private void OnImportConfig()
+        {
+            var dialog = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "导入 Pynelith 配置",
+                Filter = "JSON 配置 (*.json)|*.json|所有文件 (*.*)|*.*",
+                CheckFileExists = true,
+            };
+
+            if (dialog.ShowDialog(this) != true)
+            {
+                return;
+            }
+
+            IslandConfig? imported = ConfigStore.Import(dialog.FileName);
+            if (imported == null)
+            {
+                MessageBox.Show(this, "这个文件不是有效的 Pynelith 配置文件，当前设置未改动。", "Pynelith",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var confirm = MessageBox.Show(this,
+                "导入会覆盖当前全部设置（包括主题、尺寸、动画与玻璃参数），是否继续？", "Pynelith",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+            if (confirm != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            _service.Replace(imported);
+            RefreshAllControls();
+            MessageBox.Show(this, "配置已导入并生效。", "Pynelith",
+                MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
         private UIElement BuildAppearancePage()
@@ -350,7 +452,8 @@ namespace Pynelith.Island.Views
 
             var theme = NewGroup(page, "主题");
             AddSegmented(theme, "界面主题", ThemeStyles.All,
-                () => Config.Theme, v => Config.Theme = v);
+                () => Config.Theme, v => Config.Theme = v,
+                resetTo: ThemeStyles.LiquidGlass);
             AddNote(theme, "液态玻璃", "抓屏折射 + 色散，最接近真实玻璃；会占用少量 CPU");
             AddNote(theme, "纯黑 / 磨砂", "静态底色，不做屏幕采样，适合低配机器或省电场景");
 
@@ -363,19 +466,51 @@ namespace Pynelith.Island.Views
                 + "液态玻璃本身是抓屏折射，不受此项影响。");
 
             var compat = NewGroup(page, "兼容");
-            AddToggle(compat, "兼容模式（截图与录屏可见）",
+            AddToggle(compat, "兼容模式（降低动画开销）",
                 () => Config.ScreenshotCompatible, v => Config.ScreenshotCompatible = v);
-            AddDescription(compat, "开启后窗口不再被排除出截图/录屏：岛能出现在录制画面里，实时折射、色散与边缘高光与关闭时完全一致。");
+            AddDescription(compat,
+                "开启后放慢融球与呼吸动画，并让窗口可以被截图/录屏拍到："
+                + "液态玻璃改为静态半透明玻璃片（不做抓屏折射），性能也更好；关闭后恢复真实折射，"
+                + "此时窗口为保证采样不被自身污染会从截图/录屏中隐去。");
 
             var glass = NewGroup(page, "玻璃");
-            AddStepper(glass, "染色浓度", 0, 1, 0.01, 2,
-                () => Config.GlassBlurStrength, v => Config.GlassBlurStrength = v);
-            AddDescription(glass, "越低越通透：0 只剩折射，1 几乎是不透明的黑玻璃。");
+            AddSegmented(glass, "性能档位", GlassPerformanceModes.All,
+                () => Config.Glass.PerformanceMode, v => Config.Glass.PerformanceMode = v,
+                resetTo: GlassPerformanceModes.Auto);
+            AddNote(glass, "档位说明",
+                "高性能 = 实时抓屏 24fps + 完整折射/色散；均衡 = 16fps、轻量折射、关闭色散；"
+                + "节能 = 不抓屏的静态玻璃片；关闭 = 普通半透明面板。自动按显存与动画档位落档。");
+            AddSegmented(glass, "材质", GlassMaterials.All,
+                () => Config.Glass.Material, v => Config.Glass.Material = v,
+                resetTo: GlassMaterials.Regular);
+            AddNote(glass, "材质说明",
+                "常规 = 保留自适应着色，可读性最好；清透 = 几乎不染色、模糊更轻，主要靠折射与边缘高光成形。");
+            AddStepper(glass, "染色程度", 0, 1, 0.01, 2,
+                () => Config.Glass.Tint, v => Config.Glass.Tint = v, resetTo: 0);
+            AddStepper(glass, "模糊半径", 0, 12, 0.5, 1,
+                () => Config.Glass.BlurRadius, v => Config.Glass.BlurRadius = v, resetTo: 2);
+            AddStepper(glass, "折射强度", 0, 2, 0.05, 2,
+                () => Config.Glass.Refraction, v => Config.Glass.Refraction = v, resetTo: 1.1);
+            AddStepper(glass, "色散强度", 0, 0.3, 0.01, 2,
+                () => Config.Glass.Dispersion, v => Config.Glass.Dispersion = v, resetTo: 0.15);
+            AddStepper(glass, "边缘厚度", 8, 80, 2, 0,
+                () => Config.Glass.EdgeThickness, v => Config.Glass.EdgeThickness = v, resetTo: 44);
+            AddStepper(glass, "Fresnel 高光", 0, 1, 0.05, 2,
+                () => Config.Glass.Fresnel, v => Config.Glass.Fresnel = v, resetTo: 0);
             AddStepper(glass, "圆角半径", 0, 60, 1, 0,
-                () => Config.CornerRadius, v => Config.CornerRadius = v);
+                () => Config.CornerRadius, v => Config.CornerRadius = v, resetTo: 24);
+            AddButton(glass, "恢复玻璃默认值", () =>
+            {
+                Config.Glass.ResetToDefaults();
+                RefreshAllControls();
+            });
+            AddDescription(glass,
+                "保持液态玻璃的折射、模糊与边缘光，只把玻璃压向黑色：染色 0 = 不染色，1 = 最大 85% 黑色；"
+                + "兼容模式下同样生效。带 ↺ 标记的行表示当前值偏离默认值，点 ↺ 可单项恢复。"
+                + "材质参数全部即时生效，只有性能档位在「抓屏 ↔ 静态玻璃片」之间切换时会重装玻璃层。");
 
             var layout = NewGroup(page, "排版");
-            AddStepper(layout, "全局缩放", 0.6, 1.8, 0.05, 2,
+            AddStepper(layout, "全局缩放", 0.4, 1.8, 0.05, 2,
                 () => Config.GlobalScale, v => Config.GlobalScale = v, "×");
 
             return page;
@@ -568,6 +703,70 @@ namespace Pynelith.Island.Views
             return page;
         }
 
+        /// <summary>
+        /// 融球（第二视觉层）设置页。
+        /// 主岛负责持续系统信息，融球负责高优先级状态提醒；
+        /// 所有触发来源、通知筛选与外观交互都收敛在这里。
+        /// </summary>
+        private UIElement BuildBlobPage()
+        {
+            var page = NewPage();
+
+            var master = NewGroup(page, "融球状态提醒");
+            AddToggle(master, "启用融球小球",
+                () => Config.EnableBlobIndicator, v => Config.EnableBlobIndicator = v);
+            AddDescription(master,
+                "状态触发时从主岛边缘挤出一颗液态小球，经「拉伸 — 断开 — 回弹」独立悬浮；"
+                + "状态结束或点击归位后自动融回主岛。");
+
+            var sources = NewGroup(page, "触发来源");
+            AddToggle(sources, "麦克风被占用",
+                () => Config.BlobMicrophone, v => Config.BlobMicrophone = v);
+            AddToggle(sources, "摄像头被占用",
+                () => Config.BlobCamera, v => Config.BlobCamera = v);
+            AddToggle(sources, "屏幕录制",
+                () => Config.BlobScreenRecording, v => Config.BlobScreenRecording = v);
+            AddToggle(sources, "性能告警",
+                () => Config.BlobPerformance, v => Config.BlobPerformance = v);
+            AddStepper(sources, "性能阈值 (%)", 50, 100, 5, 0,
+                () => Config.BlobPerformanceThreshold, v => Config.BlobPerformanceThreshold = (int)Math.Round(v));
+            AddToggle(sources, "高优先级通知",
+                () => Config.BlobNotification, v => Config.BlobNotification = v);
+            AddToggle(sources, "插件动作反馈",
+                () => Config.BlobPlugin, v => Config.BlobPlugin = v);
+            AddToggle(sources, "AI 助手状态",
+                () => Config.BlobSiri, v => Config.BlobSiri = v);
+            AddNote(sources, "麦克风 / 录屏检测（实验性）",
+                "读取 Windows 隐私用量注册表判断是否有应用正在使用麦克风 / 录屏；"
+                + "部分系统版本或第三方软件不会写入该记录，检测可能不生效，不影响其它功能。");
+            AddNote(sources, "性能告警",
+                "CPU 或内存持续 5 秒高于阈值才触发，触发后 60 秒内不重复提醒。");
+            AddNote(sources, "通知规则",
+                "通知默认不触发小球；填写应用白名单或关键词后，命中才弹出，避免打扰。");
+
+            var filter = NewGroup(page, "通知筛选");
+            AddTextBox(filter, "应用白名单",
+                () => Config.BlobNotificationApps, v => Config.BlobNotificationApps = v);
+            AddTextBox(filter, "关键词",
+                () => Config.BlobNotificationKeywords, v => Config.BlobNotificationKeywords = v);
+            AddNote(filter, "格式",
+                "多个值用逗号分隔；应用名命中白名单，或通知标题 / 正文命中任一关键词时触发。");
+
+            var look = NewGroup(page, "外观与交互");
+            AddStepper(look, "小球直径 (%)", 50, 100, 5, 0,
+                () => Config.BlobDiameterRatio * 100, v => Config.BlobDiameterRatio = v / 100);
+            AddToggle(look, "悬停显示预览",
+                () => Config.BlobHoverPreview, v => Config.BlobHoverPreview = v);
+            AddSegmented(look, "点击小球", BlobClickActions.All,
+                () => Config.BlobClickAction, v => Config.BlobClickAction = v);
+            AddNote(look, "直径", "100% 表示小球直径与主岛高度一致，内部状态点同步等比缩放。");
+            AddDescription(look,
+                "小球与主岛共用同一套玻璃调色与色散逻辑，并受动画档位、兼容模式约束："
+                + "省电档关闭呼吸与录屏红点闪烁，兼容模式下完全静止以保证截图一致。");
+
+            return page;
+        }
+
         /// <summary>历史里的一个应用分组：应用名 + 条数，下方列出该应用的每条通知。</summary>
         private static UIElement BuildHistoryGroup(NotificationGroup group)
         {
@@ -648,6 +847,9 @@ namespace Pynelith.Island.Views
             AddNote(control, "控制通道", "SMTC 系统媒体传输控件（全局会话自动扫描）");
             AddNote(control, "可用操作", "播放 / 暂停、上一首、下一首；点击岛本体 = 展开详情");
             AddNote(control, "显示时机", "仅在检测到正在播放的会话时出现；播放器退出后自动回到待机");
+            AddToggle(control, "律动条跟随音乐跳动",
+                () => Config.ReactiveWaveform, v => Config.ReactiveWaveform = v);
+            AddNote(control, "律动条", "仅在展开面板且正在播放时采样系统输出，不录音、不落盘；关闭后竖条保持静态");
 
             var align = NewGroup(page, "进度对齐");
             AddDropdown(align, "音频版本预设", BuildPresetOptions(),
@@ -1284,6 +1486,104 @@ namespace Pynelith.Island.Views
 
         private static StackPanel NewPage() => new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
 
+        #region 设置搜索
+
+        /// <summary>搜索框文本变化：切换占位文字并即时过滤当前页。</summary>
+        private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
+        {
+            _searchQuery = SearchBox.Text ?? string.Empty;
+            SearchPlaceholder.Visibility = _searchQuery.Length == 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            ApplySearchFilter();
+        }
+
+        /// <summary>
+        /// 按关键词过滤当前页：页面结构为「分组标题 TextBlock + 卡片 Border(内含 rows)」交替，
+        /// 逐行匹配文字，没匹配的分组整块隐藏；一个都没匹配时显示空状态。
+        /// 清空关键词后全部恢复。
+        /// </summary>
+        private void ApplySearchFilter()
+        {
+            if (!_pages.TryGetValue(_currentPage, out UIElement? page) || page is not StackPanel panel)
+            {
+                return;
+            }
+
+            string query = _searchQuery.Trim();
+            bool searching = query.Length > 0;
+            bool anyVisible = false;
+
+            for (int i = 0; i + 1 < panel.Children.Count; i += 2)
+            {
+                if (panel.Children[i] is not TextBlock header || panel.Children[i + 1] is not Border card)
+                {
+                    continue;
+                }
+
+                if (card.Child is not StackPanel rows)
+                {
+                    continue;
+                }
+
+                bool groupVisible = false;
+                foreach (UIElement child in rows.Children)
+                {
+                    if (!searching)
+                    {
+                        child.Visibility = Visibility.Visible;
+                        groupVisible = true;
+                        continue;
+                    }
+
+                    // 行间分隔线（Height=1 的空 Border）在搜索时一律收起，避免露出孤立细线。
+                    if (child is Border { Child: null, Height: <= 1 })
+                    {
+                        child.Visibility = Visibility.Collapsed;
+                        continue;
+                    }
+
+                    bool match = ContainsText(child, query);
+                    child.Visibility = match ? Visibility.Visible : Visibility.Collapsed;
+                    groupVisible |= match;
+                }
+
+                header.Visibility = groupVisible ? Visibility.Visible : Visibility.Collapsed;
+                card.Visibility = groupVisible ? Visibility.Visible : Visibility.Collapsed;
+                anyVisible |= groupVisible;
+            }
+
+            if (_emptyNotice != null)
+            {
+                _emptyNotice.Visibility = searching && !anyVisible
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+        }
+
+        /// <summary>递归拼接元素内全部 TextBlock 文本，判断是否包含关键词（不区分大小写）。</summary>
+        private static bool ContainsText(DependencyObject node, string query)
+        {
+            if (node is TextBlock text && !string.IsNullOrEmpty(text.Text)
+                && text.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            int count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(node);
+            for (int i = 0; i < count; i++)
+            {
+                if (ContainsText(System.Windows.Media.VisualTreeHelper.GetChild(node, i), query))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        #endregion
+
         private StackPanel NewGroup(StackPanel page, string header)
         {
             page.Children.Add(new TextBlock
@@ -1307,7 +1607,7 @@ namespace Pynelith.Island.Views
             return rows;
         }
 
-        private Grid NewRow(StackPanel rows, string label)
+        private Grid NewRow(StackPanel rows, string label, Func<bool>? isModified = null, Action? onReset = null)
         {
             if (rows.Children.Count > 0)
             {
@@ -1318,21 +1618,74 @@ namespace Pynelith.Island.Views
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            row.Children.Add(new TextBlock
+            var labelText = new TextBlock
             {
                 Text = label,
                 FontSize = 13,
                 Foreground = TextPrimary,
                 VerticalAlignment = VerticalAlignment.Center,
-            });
+            };
+
+            var labelHost = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            labelHost.Children.Add(labelText);
+            row.Children.Add(labelHost);
+
+            // 「已修改」标记 + 单行恢复默认：只在调用方给出默认值的行上出现（设置页要求 9）。
+            if (isModified != null && onReset != null)
+            {
+                var marker = new Button
+                {
+                    Content = "↺",
+                    FontSize = 12,
+                    Width = 18,
+                    Height = 18,
+                    Padding = new Thickness(0),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    Cursor = Cursors.Hand,
+                    Focusable = false,
+                    Foreground = AccentBrush,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    ToolTip = "恢复默认值",
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Visibility = Visibility.Collapsed,
+                };
+                marker.Click += (_, _) =>
+                {
+                    onReset();
+                    RefreshAllControls();
+                };
+
+                labelHost.Children.Add(marker);
+                _refreshers.Add(() => marker.Visibility = isModified() ? Visibility.Visible : Visibility.Collapsed);
+            }
 
             rows.Children.Add(row);
             return row;
         }
 
-        private void AddToggle(StackPanel rows, string label, Func<bool> read, Action<bool> write)
+        /// <summary>重新执行所有控件的刷新（单项恢复默认后同步行标记 / 联动状态）。</summary>
+        private void RefreshAllControls()
         {
-            var row = NewRow(rows, label);
+            bool wasLoading = _loading;
+            _loading = true;
+            foreach (Action refresh in _refreshers)
+            {
+                refresh();
+            }
+
+            _loading = wasLoading;
+        }
+
+        private void AddToggle(StackPanel rows, string label, Func<bool> read, Action<bool> write, bool? resetTo = null)
+        {
+            Func<bool>? modified = resetTo.HasValue ? () => read() != resetTo.Value : null;
+            Action? reset = resetTo.HasValue ? () => write(resetTo.Value) : null;
+            var row = NewRow(rows, label, modified, reset);
 
             var toggle = new CheckBox { Style = (Style)FindResource("IosToggle"), VerticalAlignment = VerticalAlignment.Center };
             toggle.Checked += (_, _) => { if (!_loading) write(true); };
@@ -1369,9 +1722,14 @@ namespace Pynelith.Island.Views
             string label,
             (string Key, string Name)[] options,
             Func<string> read,
-            Action<string> write)
+            Action<string> write,
+            string? resetTo = null)
         {
-            var row = NewRow(rows, label);
+            Func<bool>? modified = resetTo != null
+                ? () => !string.Equals(read(), resetTo, StringComparison.Ordinal)
+                : null;
+            Action? reset = resetTo != null ? () => write(resetTo) : null;
+            var row = NewRow(rows, label, modified, reset);
 
             var group = new StackPanel
             {
@@ -1473,7 +1831,7 @@ namespace Pynelith.Island.Views
                 Value = true,
             };
             hover.Setters.Add(new Setter(Border.BackgroundProperty,
-                new SolidColorBrush(Color.FromArgb(0xFF, 0x47, 0x47, 0x4B))));
+                new SolidColorBrush(Color.FromArgb(0xFF, 0x38, 0x38, 0x40))));
             template.Triggers.Add(hover);
 
             var pressed = new Trigger
@@ -1482,7 +1840,7 @@ namespace Pynelith.Island.Views
                 Value = true,
             };
             pressed.Setters.Add(new Setter(Border.BackgroundProperty,
-                new SolidColorBrush(Color.FromArgb(0xFF, 0x23, 0x23, 0x26))));
+                new SolidColorBrush(Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1F))));
             template.Triggers.Add(pressed);
 
             return template;
@@ -1497,9 +1855,14 @@ namespace Pynelith.Island.Views
             int decimals,
             Func<double> read,
             Action<double> write,
-            string suffix = "")
+            string suffix = "",
+            double? resetTo = null)
         {
-            var row = NewRow(rows, label);
+            Func<bool>? modified = resetTo.HasValue
+                ? () => Math.Abs(read() - resetTo.Value) > 1e-6
+                : null;
+            Action? reset = resetTo.HasValue ? () => write(resetTo.Value) : null;
+            var row = NewRow(rows, label, modified, reset);
 
             var valueText = new TextBlock
             {

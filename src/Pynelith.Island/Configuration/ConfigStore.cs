@@ -73,6 +73,24 @@ namespace Pynelith.Island.Configuration
                 config.CornerRadius = 24;
             }
 
+            // 融球直径基准从「胶囊高度的 55%」改成「与胶囊等高」：旧默认值直接升级，
+            // 用户自己调过比例的保持不动。
+            if (Math.Abs(config.BlobDiameterRatio - 0.55) < 0.001)
+            {
+                config.BlobDiameterRatio = 1.0;
+            }
+
+            // 融球来源一次性精简：旧版把八种来源全开，实际只有系统隐私占用有意义。
+            // 迁移只做一次，之后用户在设置里的选择不会被再覆盖。
+            if (!config.BlobProfileTrimmed)
+            {
+                config.BlobPerformance = false;
+                config.BlobNotification = false;
+                config.BlobSiri = false;
+                config.BlobPlugin = false;
+                config.BlobProfileTrimmed = true;
+            }
+
             // 老配置里插件市场地址是空的：补上官方市场，升级后开箱即用
             if (string.IsNullOrWhiteSpace(config.PluginCatalogUrl))
             {
@@ -95,6 +113,57 @@ namespace Pynelith.Island.Configuration
 
         [DllImport("user32.dll")]
         private static extern int GetSystemMetrics(int index);
+
+        /// <summary>导出配置到指定文件（JSON，与 config.json 同格式，便于备份 / 跨机迁移）。</summary>
+        public static void Export(IslandConfig config, string path)
+        {
+            if (config == null)
+            {
+                throw new ArgumentNullException(nameof(config));
+            }
+
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("导出路径为空", nameof(path));
+            }
+
+            string? folder = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(folder))
+            {
+                System.IO.Directory.CreateDirectory(folder);
+            }
+
+            File.WriteAllText(path, JsonSerializer.Serialize(config, Options), Encoding.UTF8);
+        }
+
+        /// <summary>
+        /// 从导出文件读回配置；文件不存在 / 损坏 / 格式不对时返回 null，
+        /// 由调用方提示用户，绝不覆盖现有配置。
+        /// </summary>
+        public static IslandConfig? Import(string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                {
+                    return null;
+                }
+
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                IslandConfig? config = JsonSerializer.Deserialize<IslandConfig>(json, Options);
+                if (config == null)
+                {
+                    return null;
+                }
+
+                Migrate(config);
+                return config;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
 
         /// <summary>写入配置（先写临时文件再替换，避免半截文件）。</summary>
         public static void Save(IslandConfig config)

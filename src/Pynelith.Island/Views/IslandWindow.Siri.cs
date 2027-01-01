@@ -34,9 +34,6 @@ namespace Pynelith.Island.Views
         /// <summary>快捷键消息挂接的宿主窗口（热键消息由它派发）。</summary>
         private HwndSource? _siriHotkeySource;
 
-        /// <summary>当前透镜玻璃是否跑在"兼容模式"（不排除抓屏）下。</summary>
-        private bool _siriGlassCompat = true;
-
         /// <summary>
         /// 初始化 Siri 组件：装玻璃层、建光带定时器、订阅状态变化。
         /// 组件被禁用时不装玻璃、不开麦，胶囊只保留普通内容。
@@ -67,23 +64,22 @@ namespace Pynelith.Island.Views
         /// 装/换透镜玻璃层。
         ///
         /// 装在正方形 SiriOrb 上，着色器的椭圆 SDF 才能裁出正圆。
-        /// ExcludeFromCapture 必须跟随「兼容模式」：
-        /// 兼容模式下整个岛要留在抓屏范围里（截图/录屏可见），
-        /// 如果这里仍按默认排除，会把窗口从抓屏里摘掉，
-        /// 导致球体采样到的是一片空背景 —— 横光看起来像贴在平面上，
-        /// 和折射完全脱节。
+        /// 常规模式 ExcludeFromCapture 为 true：透镜的折射同样靠"玻璃外侧的真实桌面像素"，
+        /// 一旦把岛自己抓进抓屏，采样遮罩会把内部抹平，折射就只剩一圈边。
+        /// 兼容模式则不做抓屏、不排除捕获，保证截图/录屏能看到。
         /// </summary>
         private void InstallSiriGlass()
         {
             _siriGlass?.Dispose();
             _siriGlass = null;
+            _siriGlassCompat = false;
 
             if (_siri == null || _siri.Config.LowGpuMode)
             {
                 return;
             }
 
-            _siriGlassCompat = Config.ScreenshotCompatible;
+            bool compat = Config.ScreenshotCompatible;
 
             try
             {
@@ -91,44 +87,35 @@ namespace Pynelith.Island.Views
                     SiriOrb,
                     new LensGlowSurface.LensStyle
                     {
-                        BezelWidth = 26,
-                        Thickness = 30,
-                        GlassIor = 1.46,
-                        Dispersion = 0.07,
-                        // 上黑下透：上半边是深色玻璃（保留折射，只压暗染色），
-                        // 下半边完全透明、只走桌面折射，中间平滑过渡。
-                        TintAmount = 0.86,
-                        HorizonSplit = 0.5,
-                        HorizonSoftness = 0.18,
+                        // 视频六层材质默认参数：边宽 44 / 偏移 1.1 倍 / 衰减 2.6 / 放大 0.05 /
+                        // 色散 ±15% / 模糊 2px / 着色随 busyness 自动在 16%–38% 间加厚 / 亮度滞回切换深浅玻璃。
+                        RimWidth = LiquidGlassMaterial.Rim,
+                        Refraction = LiquidGlassMaterial.Refraction,
+                        Falloff = LiquidGlassMaterial.Falloff,
+                        Magnify = LiquidGlassMaterial.Magnify,
+                        Dispersion = LiquidGlassMaterial.Dispersion,
+                        BlurRadius = LiquidGlassMaterial.Blur,
+                        AutoTint = true,
+                        AutoGlassShade = true,
                         BandHalfWidth = 1.0,
                         BandCoreBrightness = 0.90,
-                        CaptureMargin = 120,
+                        CaptureMargin = 72,
                         FramesPerSecond = 24,
-                        // 兼容模式（可录屏）下不再把窗口排除出抓屏，而是用采样遮罩剔除自身区域：
-                        // 遮罩内的像素由四邻边缘插值重建，因此折射 + 色散仍然生效，且不会被录屏漏掉。
                         TransparentInterior = false,
-                        ExcludeFromCapture = !Config.ScreenshotCompatible,
+                        // 兼容模式窗口必须能被截到，此时退化为静态玻璃 + 光带（仍带视频的着色与边缘光）
+                        UseScreenBackdrop = !compat,
+                        ExcludeFromCapture = !compat,
                     });
 
                 // 重建后要把当前光带状态推一次，否则要等下一次 Tick 才有亮度
                 _siriGlass.SetState(_siriGlowIntensity, _siriGlowCollapse, Math.Clamp(_siriSpring.Value, 0, 1));
+                _siriGlassCompat = compat;
             }
             catch (Exception)
             {
                 // 玻璃层装不上（驱动异常等）：透镜退化为纯光带，不影响语音功能。
                 _siriGlass = null;
             }
-        }
-
-        /// <summary>兼容模式切换后重建透镜玻璃（显示亲和力作用在窗口上，只能重装）。</summary>
-        private void RefreshSiriGlass()
-        {
-            if (_siriGlassCompat == Config.ScreenshotCompatible)
-            {
-                return;
-            }
-
-            InstallSiriGlass();
         }
 
         /// <summary>启动 Siri 组件（异步加载唤醒模型）。</summary>
@@ -429,6 +416,9 @@ namespace Pynelith.Island.Views
             {
                 ExpandSiri();
             }
+
+            // 融球作为副状态指示：不抢主岛焦点
+            UpdateSiriBlob(snap.State);
         }
 
         /// <summary>文字输入回车提交。</summary>

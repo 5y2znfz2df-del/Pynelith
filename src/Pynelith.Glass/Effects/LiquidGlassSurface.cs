@@ -1,7 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
+using System.Windows.Data;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -11,85 +11,124 @@ using Pynelith.Glass.Interop;
 
 namespace Pynelith.Glass.Effects
 {
+    /// <summary>一次背景读数（与 @myna/liquidglass 的 GlassReading 对应）。</summary>
+    public readonly struct GlassReading
+    {
+        public GlassReading(double luminance, double busyness, bool darkGlass, double tintAmount)
+        {
+            Luminance = luminance;
+            Busyness = busyness;
+            DarkGlass = darkGlass;
+            TintAmount = tintAmount;
+        }
+
+        /// <summary>背景平均相对亮度 0..1。</summary>
+        public double Luminance { get; }
+
+        /// <summary>背景亮度离散度 0..1，越大越"花"。</summary>
+        public double Busyness { get; }
+
+        /// <summary>true = 深色玻璃（背景暗，用浅色墨）；false = 浅色玻璃（深色墨）。</summary>
+        public bool DarkGlass { get; }
+
+        /// <summary>实际施加的着色透明度 0..1。</summary>
+        public double TintAmount { get; }
+    }
+
     /// <summary>
-    /// 把液态玻璃效果安装到任意 FrameworkElement。
-    /// UI 模块只需一行：
-    /// <code>
-    /// var glass = LiquidGlassSurface.Install(myPanel, new LiquidGlassSurface.LiquidGlassStyle());
-    /// </code>
+    /// 把液态玻璃效果安装到任意 FrameworkElement —— 六层材质（视频《我复刻了真正的液态玻璃！》）。
     ///
     /// 工作原理：
-    /// 1. 定时抓取元素背后的屏幕像素（GDI BitBlt，复用缓冲，无每帧分配）；
-    /// 2. 作为 <see cref="LiquidGlassEffect"/> 的采样输入，做轻模糊 + 高饱和 + 边缘透镜折射；
-    /// 3. 宿主窗口默认以 WDA_EXCLUDEFROMCAPTURE 排除自身，避免采样自反馈；
-    ///    需要出现在录屏里时改为遮罩自身区域，折射参数与效果保持不变；
-    /// 4. 采样不可用时自动降级为「元素自身内容 + 高光/亮边」的玻璃片效果。
+    /// 1. 定时抓取元素背后的屏幕像素（GDI BitBlt 独立工作线程，复用缓冲）；
+    /// 2. 着色器按视频六层渲染：模糊与提亮 → 边缘折射（44px/1.1倍/±15%色散）→ 着色 → 边缘光；
+    ///    投影（0 0 0 .5px 6% + 0 6px 24px 8%）由注入的 WPF 图层绘制；
+    /// 3. 每帧采样背景平均亮度与 busyness：着色透明度按 busyness 在 6%–22%（浅）/16%–38%（深）间自动加厚，
+    ///    平均亮度 0.47/0.53 滞回切换深/浅玻璃并触发 <see cref="ReadingChanged"/> 让宿主切换文字墨色；
+    /// 4. 宿主窗口以 WDA_EXCLUDEFROMCAPTURE 排除自身，避免自采样反馈；
+    /// 5. 采样不可用时退化为静态玻璃片（仍有投影、着色、边缘光，无折射）。
     ///
-    /// 注意：宿主窗口需 <c>AllowsTransparency="True"</c> 才能让圆角外的桌面透出。
-    /// 传入 Panel（Grid/Canvas）时，模块会在其底层注入玻璃层，原有子元素照常显示在玻璃之上；
-    /// 传入其他元素时，该元素自身的绘制内容会被玻璃替换（仅剩玻璃外观）。
+    /// 传入 Panel（Grid/Canvas）时，模块会在底层注入「投影层 + 玻璃层 + 轮廓亮线层」，
+    /// 原有子元素照常显示在玻璃之上。
     /// </summary>
     public sealed class LiquidGlassSurface : IDisposable
     {
-        /// <summary>液态玻璃外观参数（默认值取自 liquid-glass-rs 的番茄钟玻璃）。</summary>
+        /// <summary>液态玻璃外观参数（默认值取自视频推荐参数 / @myna/liquidglass 0.3.0）。</summary>
         public sealed class LiquidGlassStyle
         {
             /// <summary>圆角半径（DIP）。</summary>
             public double CornerRadius { get; set; } = 46;
 
-            /// <summary>边缘折射带宽度（DIP），越大折射范围越宽。</summary>
-            public double BezelWidth { get; set; } = 26;
+            /// <summary>边缘折射带宽度（DIP），视频推荐 44px。</summary>
+            public double RimWidth { get; set; } = LiquidGlassMaterial.Rim;
 
-            /// <summary>玻璃厚度（DIP），决定折射位移量。</summary>
-            public double Thickness { get; set; } = 34;
+            /// <summary>边缘偏移倍数（相对边宽），视频推荐 1.1。</summary>
+            public double Refraction { get; set; } = LiquidGlassMaterial.Refraction;
 
-            /// <summary>折射率，默认 1.42。</summary>
-            public double GlassIor { get; set; } = 1.42;
+            /// <summary>折射衰减指数。</summary>
+            public double Falloff { get; set; } = LiquidGlassMaterial.Falloff;
 
-            /// <summary>RGB 色散。</summary>
-            public double Dispersion { get; set; } = 0.05;
+            /// <summary>中心放大比例。</summary>
+            public double Magnify { get; set; } = LiquidGlassMaterial.Magnify;
 
-            /// <summary>染色强度 0..1，黑玻璃约 0.70。</summary>
-            public double TintAmount { get; set; } = 0.70;
+            /// <summary>RGB 色散 ÷15%。</summary>
+            public double Dispersion { get; set; } = LiquidGlassMaterial.Dispersion;
+
+            /// <summary>背景模糊半径（DIP），视频推荐 2px。</summary>
+            public double BlurRadius { get; set; } = LiquidGlassMaterial.Blur;
+
+            /// <summary>着色透明度是否按背景 busyness 自动调整（浅 6%–22% / 深 16%–38%）。</summary>
+            public bool AutoTint { get; set; } = true;
+
+            /// <summary>AutoTint = false 时使用的固定着色透明度。</summary>
+            public double FixedTintAmount { get; set; } = LiquidGlassMaterial.TintDarkMin;
 
             /// <summary>
-            /// 表面整体不透明度 0..1，默认 1（采样模式）。
-            /// 不做屏幕采样的可用录制模式建议 0.86–0.92，让桌面透出来。
+            /// 染色程度 0..1：在保持液态玻璃（折射 / 模糊 / 内发光 / 边缘亮线）的前提下把玻璃压向黑色，
+            /// 1 = 最大 85% 黑（<see cref="LiquidGlassMaterial.DarkenMax"/>）。抓屏与静态底图模式都生效。
             /// </summary>
+            public double Darken { get; set; }
+
+            /// <summary>
+            /// 边缘 Fresnel 高光强度 0..1（越贴近轮廓越亮、迎光侧更强）。
+            /// 默认 0 = 关闭，保持视频六层原版材质；由设置页「边缘高光」滑杆打开。
+            /// </summary>
+            public double Fresnel { get; set; }
+
+            /// <summary>文字墨色是否按背景平均亮度自动切换（0.47/0.53 滞回）。</summary>
+            public bool AutoInk { get; set; } = true;
+
+            /// <summary>AutoInk = false 时固定玻璃明暗：true = 深色玻璃（浅墨），false = 浅色玻璃（深墨）。</summary>
+            public bool DarkGlass { get; set; }
+
+            /// <summary>表面整体不透明度 0..1（兼容 / 免抓屏主题可略低让桌面透出）。</summary>
             public double SurfaceOpacity { get; set; } = 1.0;
 
-            /// <summary>渐变染色上端（近黑）。</summary>
-            public Color TintTop { get; set; } = Color.FromRgb(5, 6, 8);
-
-            /// <summary>渐变染色下端（偏蓝灰）。</summary>
-            public Color TintBottom { get; set; } = Color.FromRgb(24, 28, 36);
-
-            /// <summary>抓屏余量（DIP）：边缘折射需要采到玻璃外侧的像素。</summary>
-            public double CaptureMargin { get; set; } = 120;
+            /// <summary>是否绘制视频第 1 层投影（0 0 0 .5px 6% + 0 6px 24px 8%）。</summary>
+            public bool AddOuterShadow { get; set; } = true;
 
             /// <summary>
-            /// 内部是否只输出染色 alpha，让宿主窗口透出真实桌面（录屏兼容模式）。
-            /// 开启后玻璃内部不再用采样画面做不透明覆盖，而是按染色强度半透明，
-            /// 边缘折射带保持不透明，最终合成结果与关闭时一致；
-            /// 关闭（默认）时内部由屏幕采样完全不透明覆盖。
+            /// 不抓屏时玻璃层的静态底图（纯黑 / 磨砂 / 兼容模式使用）。
+            /// 为空时使用默认的深色渐变。
             /// </summary>
-            public bool TransparentInterior { get; set; }
+            public Brush? StaticBackdrop { get; set; }
 
-            /// <summary>光源是否跟随鼠标（跟手效果）。</summary>
-            public bool LightFollowsCursor { get; set; } = true;
+            /// <summary>
+            /// 抓屏余量（DIP）：边缘折射最大位移约 1.1×44≈48px，加模糊采样后至少 64。
+            /// </summary>
+            public double CaptureMargin { get; set; } = 72;
 
-            /// <summary>屏幕采样帧率，默认 30；跟随窗口移动足够。</summary>
-            public int FramesPerSecond { get; set; } = 30;
+            /// <summary>抓屏图像降采样倍率：保持 1 以保留边缘折射清晰度。</summary>
+            public int BackdropDownscale { get; set; } = 1;
 
-            /// <summary>关闭后不做屏幕采样（仅玻璃片外观，无背景折射）。</summary>
+            /// <summary>屏幕采样帧率，默认 24。</summary>
+            public int FramesPerSecond { get; set; } = 24;
+
+            /// <summary>关闭后不做屏幕采样（仅静态玻璃外观，无背景折射）。</summary>
             public bool UseScreenBackdrop { get; set; } = true;
 
             /// <summary>
             /// 是否把宿主窗口排除出截屏/录屏。
-            /// 默认 true —— 让屏幕采样抓不到自己，避免自反馈。
-            /// 若需要窗口出现在远程桌面/串流/录屏画面中，必须设为 false；
-            /// 此时采样仍照常进行，但会把玻璃自身的区域从抓屏图里遮掉，
-            /// 因此折射、色散与边缘高光与排除捕获时完全一致。
+            /// 默认 true；设为 false 时采样会用遮罩抹掉玻璃自身，保证折射一致又能在录屏里看到。
             /// </summary>
             public bool ExcludeFromCapture { get; set; } = true;
         }
@@ -97,6 +136,9 @@ namespace Pynelith.Glass.Effects
         private readonly FrameworkElement _target;
         private readonly FrameworkElement _surface;
         private readonly Border? _injectedLayer;
+        private readonly Border? _shadowLayer;
+        private readonly Panel? _shadowParent;
+        private readonly Border? _hairlineLayer;
         private readonly LiquidGlassEffect _effect;
         private readonly LiquidGlassStyle _style;
 
@@ -108,28 +150,102 @@ namespace Pynelith.Glass.Effects
         private bool _usesScreenBackdrop;
         private bool _disposed;
 
+        // 06 文字着色：墨色状态机（滞回）。_inkIsDark = 浅色玻璃（深色墨）。
+        private bool _inkIsDark = true;
+        private bool _stateApplied;
+        private bool _appliedDarkGlass;
+        private double _appliedTint = -1;
+
+        // 染色程度 0..1（与着色器 Darken 常量对应）
+        private double _darken;
+
+        // 抓屏缓冲容量（设备像素），只增不减，避免形变过程中反复重建纹理
+        private int _captureCapacityWidth;
+        private int _captureCapacityHeight;
+
+        /// <summary>
+        /// 背景读数变化（着色透明度 / 墨色切换）。每帧可能触发，宿主应做轻量更新。
+        /// 无屏幕采样时不会触发。
+        /// </summary>
+        public event Action<GlassReading>? ReadingChanged;
+
         private LiquidGlassSurface(FrameworkElement target, LiquidGlassStyle style)
         {
             _target = target;
             _style = style;
 
             // ShaderEffect 会用自身输入替换元素的全部绘制内容，
-            // 因此当目标是面板（Grid/Canvas 等）时，在底层插入一个专用玻璃层，
+            // 因此当目标是面板（Grid/Canvas 等）时，在底层插入专用玻璃层，
             // 面板原有的子元素继续显示在玻璃之上。
             if (target is Panel panel)
             {
+                // 01 投影层：8% 黑剪影 + 向下 6px、24px 模糊的 8% 黑投影；0.5px 6% 黑描边单独一层。
+                // 投影必须画在元素外侧：如果目标自身被父级 Clip 裁成胶囊形（灵动岛 CapsuleHost），
+                // 投影层就插到父面板里、与目标同尺寸同对齐，位于目标正下方。
+                if (style.AddOuterShadow)
+                {
+                    var shadowBrush = new SolidColorBrush(Color.FromArgb(0x14, 0x00, 0x00, 0x00));
+                    shadowBrush.Freeze();
+                    _shadowLayer = new Border
+                    {
+                        Background = shadowBrush,
+                        IsHitTestVisible = false,
+                        Effect = new DropShadowEffect
+                        {
+                            Color = Colors.Black,
+                            BlurRadius = LiquidGlassMaterial.ShadowBlur,
+                            ShadowDepth = LiquidGlassMaterial.ShadowDepth,
+                            Direction = 270,
+                            Opacity = 1.0,
+                            RenderingBias = RenderingBias.Performance,
+                        },
+                    };
+
+                    if (target.Parent is Panel parentPanel)
+                    {
+                        _shadowParent = parentPanel;
+                        _shadowLayer.HorizontalAlignment = target.HorizontalAlignment;
+                        _shadowLayer.VerticalAlignment = target.VerticalAlignment;
+                        _shadowLayer.Margin = target.Margin;
+                        BindingOperations.SetBinding(_shadowLayer, FrameworkElement.WidthProperty,
+                            new Binding(nameof(FrameworkElement.Width)) { Source = target, Mode = BindingMode.OneWay });
+                        BindingOperations.SetBinding(_shadowLayer, FrameworkElement.HeightProperty,
+                            new Binding(nameof(FrameworkElement.Height)) { Source = target, Mode = BindingMode.OneWay });
+                        int index = parentPanel.Children.IndexOf(target);
+                        parentPanel.Children.Insert(index >= 0 ? index : 0, _shadowLayer);
+                    }
+                    else
+                    {
+                        panel.Children.Insert(0, _shadowLayer);
+                    }
+                }
+
                 _injectedLayer = new Border
                 {
                     // 必须有实际绘制，否则 WPF 不会执行 Effect。
-                    // 采样模式下这层只是占位；非采样模式用斜向冷/暖渐变当玻璃本体，
-                    // 这样边缘折射采样能"掰"出肉眼可见的色相变化，避免死板的塑料片。
                     Background = style.UseScreenBackdrop
                         ? new SolidColorBrush(Color.FromArgb(1, 0, 0, 0))
-                        : CreateStaticGlassBrush(),
+                        : (style.StaticBackdrop ?? CreateStaticGlassBrush()),
                     IsHitTestVisible = false,
                 };
-                panel.Children.Insert(0, _injectedLayer);
+                panel.Children.Insert(
+                    _shadowLayer != null && ReferenceEquals(_shadowLayer.Parent, panel) ? 1 : 0,
+                    _injectedLayer);
                 _surface = _injectedLayer;
+
+                if (style.AddOuterShadow)
+                {
+                    var hairlineBrush = new SolidColorBrush(LiquidGlassMaterial.HairlineColor);
+                    hairlineBrush.Freeze();
+                    _hairlineLayer = new Border
+                    {
+                        Background = Brushes.Transparent,
+                        BorderBrush = hairlineBrush,
+                        BorderThickness = new Thickness(LiquidGlassMaterial.HairlineThickness),
+                        IsHitTestVisible = false,
+                    };
+                    panel.Children.Insert(panel.Children.IndexOf(_injectedLayer) + 1, _hairlineLayer);
+                }
             }
             else
             {
@@ -141,25 +257,33 @@ namespace Pynelith.Glass.Effects
                 // 采样器默认先用元素自身内容；启用屏幕采样后替换为 ImageBrush。
                 Input = ShaderEffect.ImplicitInput,
                 CornerRadius = style.CornerRadius,
-                BezelWidth = style.BezelWidth,
-                Thickness = style.Thickness,
-                GlassIor = style.GlassIor,
+                RimWidth = style.RimWidth,
+                Refraction = style.Refraction,
+                Falloff = style.Falloff,
+                Magnify = style.Magnify,
                 Dispersion = style.Dispersion,
-                TintAmount = style.TintAmount,
-                TintTop = style.TintTop,
-                TintBottom = style.TintBottom,
+                BlurRadius = style.BlurRadius,
                 SurfaceOpacity = style.SurfaceOpacity,
-                InteriorTintWeight = style.TransparentInterior ? 1.0 : 0.0,
+                Darken = Math.Clamp(style.Darken, 0, 1) * LiquidGlassMaterial.DarkenMax,
+                Fresnel = Math.Clamp(style.Fresnel, 0, 1),
             };
+            _darken = Math.Clamp(style.Darken, 0, 1);
+
+            // 初始墨色/着色：无采样时用固定值；有采样时等第一帧读数再按 busyness 更新。
+            bool initialDark = style.AutoInk ? false : style.DarkGlass;
+            _inkIsDark = !initialDark;
+            ApplyGlassState(initialDark, style.AutoTint
+                ? LiquidGlassMaterial.AutoTint(0, initialDark)
+                : style.FixedTintAmount);
 
             _surface.Effect = _effect;
             _surface.SizeChanged += OnTargetSizeChanged;
             _effect.UpdateLayout(_surface.ActualWidth, _surface.ActualHeight, GetDpiScale());
+            SyncGeometry();
 
             // 屏幕采样与「是否排除出捕获」解耦：
             // - 排除捕获（常规模式）：抓屏里没有自己，边缘折射直接拿到真实桌面；
-            // - 不排除（录屏兼容模式）：抓屏里包含自己，采样时用遮罩把自己抹掉，
-            //   边缘折射仍然采样到玻璃外侧的真实桌面像素，色散/折射与常规模式一致。
+            // - 不排除（录屏兼容模式）：抓屏里包含自己，采样时用遮罩把自己抹掉。
             _usesScreenBackdrop = style.UseScreenBackdrop;
             if (style.UseScreenBackdrop)
             {
@@ -167,13 +291,12 @@ namespace Pynelith.Glass.Effects
             }
             else
             {
-                // 无采样：用斜向深色渐变代替背景，保留轮廓与高光。
+                // 无采样：输入就是元素自身的静态底图，按 1:1 采样。
                 if (_injectedLayer != null)
                 {
-                    _injectedLayer.Background = CreateStaticGlassBrush();
+                    _injectedLayer.Background = style.StaticBackdrop ?? CreateStaticGlassBrush();
                 }
 
-                _effect.TintAmount = 0.0;
                 SyncGeometry();
             }
         }
@@ -193,6 +316,27 @@ namespace Pynelith.Glass.Effects
         {
             configure?.Invoke(_effect);
             SyncGeometry();
+        }
+
+        /// <summary>
+        /// 染色程度 0..1：在保持液态玻璃（折射 / 模糊 / 内发光 / 边缘亮线）的前提下把玻璃压向黑色，
+        /// 1 = 最大 85% 黑。抓屏模式与兼容 / 纯黑 / 磨砂的静态底图模式都生效。
+        /// </summary>
+        public double Darken
+        {
+            get => _darken;
+            set
+            {
+                double darken = Math.Clamp(value, 0, 1);
+                if (Math.Abs(darken - _darken) < 0.001)
+                {
+                    return;
+                }
+
+                _darken = darken;
+                _effect.Darken = darken * LiquidGlassMaterial.DarkenMax;
+                SyncGeometry();
+            }
         }
 
         /// <summary>当前是否真正在做屏幕背景采样（其余情况为降级模式）。</summary>
@@ -215,6 +359,15 @@ namespace Pynelith.Glass.Effects
                 }
 
                 _surface.Opacity = opacity;
+                if (_shadowLayer != null)
+                {
+                    _shadowLayer.Opacity = opacity;
+                }
+
+                if (_hairlineLayer != null)
+                {
+                    _hairlineLayer.Opacity = opacity;
+                }
 
                 if (_timer == null)
                 {
@@ -236,12 +389,7 @@ namespace Pynelith.Glass.Effects
             }
         }
 
-        /// <summary>
-        /// 动态调整采样帧率：静止时降到 8–10fps，形变动画时提到与显示刷新同步（最高 60）。
-        /// 玻璃里的背景是 1:1 未模糊的真实桌面像素，采样率低于帧率时背景会跳帧，
-        /// 观感就是"玻璃在抖"。抓屏本身跑在独立工作线程上，这里改的是"提交请求"的频率，
-        /// 因此降频只影响画面新鲜度，不会影响 UI 线程的响应。
-        /// </summary>
+        /// <summary>动态调整采样帧率。</summary>
         public void SetFrameRate(int framesPerSecond)
         {
             if (_timer == null)
@@ -303,7 +451,7 @@ namespace Pynelith.Glass.Effects
                 ApplyDisplayAffinity(hwnd);
             }
 
-            _sampler = new ScreenSampler();
+            _sampler = new ScreenSampler(Math.Clamp(_style.BackdropDownscale, 1, 24));
             _effect.Input = _sampler.Brush;
 
             var interval = TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(_style.FramesPerSecond, 1, 60));
@@ -346,6 +494,13 @@ namespace Pynelith.Glass.Effects
                 _screenBackdropActive = false;
                 _effect.Input = ShaderEffect.ImplicitInput;
                 _timer?.Stop();
+
+                // 输入已切回元素自身内容：背景几何按 1:1 重设，避免残留抓屏的偏移 / 尺寸。
+                double scale = GetDpiScale();
+                _effect.BackdropOffset = new Point(0, 0);
+                _effect.BackdropSize = new Point(
+                    Math.Max(1, _surface.ActualWidth * scale),
+                    Math.Max(1, _surface.ActualHeight * scale));
             }
         }
 
@@ -386,50 +541,167 @@ namespace Pynelith.Glass.Effects
                 int height = Math.Max(1, (int)Math.Round(_surface.ActualHeight * dpi.DpiScaleY));
                 int margin = Math.Max(1, (int)Math.Round(_style.CaptureMargin * dpi.DpiScaleX));
 
-                // 抓屏尺寸按固定网格取整（四周补 padding、元素居中）。
-                // 形变动画期间胶囊尺寸每帧都在变，若按真实尺寸请求，工作线程每帧都要
-                // 销毁并重建 DIBSection，UI 线程也要重建 WriteableBitmap 与纹理上传，
-                // 这是液态玻璃明显发卡的首要原因；取整后同一尺寸段内只复用一次。
                 int wantWidth = width + margin * 2;
                 int wantHeight = height + margin * 2;
-                int captureWidth = QuantizeCaptureSize(wantWidth);
-                int captureHeight = QuantizeCaptureSize(wantHeight);
+                EnsureCaptureCapacity(wantWidth, wantHeight);
+
+                int captureWidth = _captureCapacityWidth;
+                int captureHeight = _captureCapacityHeight;
                 int padX = (captureWidth - wantWidth) / 2;
                 int padY = (captureHeight - wantHeight) / 2;
 
-                // 四周多抓一圈：边缘折射要采到玻璃外侧的像素，窗口移动时也不会出现错位切片。
-                // 未被排除出捕获时抓屏里会有玻璃自身，用遮罩抹掉（否则采样会不断吃到自己的输出）。
-                Int32Rect mask = _style.ExcludeFromCapture
-                    ? new Int32Rect(0, 0, 0, 0)
-                    : new Int32Rect(margin + padX, margin + padY, width, height);
+                int captureX = (int)Math.Round(origin.X) - margin - padX;
+                int captureY = (int)Math.Round(origin.Y) - margin - padY;
 
-                // 采样区几何先推给着色器：即使这一拍的帧还没抓回来，
-                // 上一帧的画面也会按正确的区域映射，不会出现错位。
-                _effect.BackdropOffset = new Point(margin + padX, margin + padY);
-                _effect.BackdropSize = new Point(captureWidth, captureHeight);
+                int screenLeft = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+                int screenTop = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+                int screenRight = screenLeft + NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
+                int screenBottom = screenTop + NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
 
-                // 抓屏在独立工作线程执行：这里只提交请求，UI 线程不做 BitBlt。
-                _sampler.Request(
-                    (int)Math.Round(origin.X) - margin - padX,
-                    (int)Math.Round(origin.Y) - margin - padY,
-                    captureWidth,
-                    captureHeight,
-                    mask);
-
-                // 把工作线程已经抓好的帧（如果上一拍已完成）交给着色器。
-                // 只有一次 memcpy，UI 线程上不再有 BitBlt 的抖动。
-                if (_sampler.TryUpload())
+                int clipLeft = Math.Max(captureX, screenLeft);
+                int clipTop = Math.Max(captureY, screenTop);
+                int clipRight = Math.Min(captureX + captureWidth, screenRight);
+                int clipBottom = Math.Min(captureY + captureHeight, screenBottom);
+                if (clipRight <= clipLeft || clipBottom <= clipTop)
                 {
-                    _screenBackdropActive = true;
+                    return;
                 }
 
-                UpdateLightAngle();
+                // 玻璃左上角在抓屏图里的位置（也是遮罩位置），跟着裁切一起平移。
+                int surfaceX = (int)Math.Round(origin.X) - clipLeft;
+                int surfaceY = (int)Math.Round(origin.Y) - clipTop;
+
+                Int32Rect mask = _style.ExcludeFromCapture
+                    ? new Int32Rect(0, 0, 0, 0)
+                    : new Int32Rect(surfaceX, surfaceY, width, height);
+                var sampleRect = new Int32Rect(surfaceX, surfaceY, width, height);
+
+                // 折射最大位移约 1.1×44≈48px + 模糊采样，输入纹理要留足余量。
+                int viewMargin = Math.Max(4, (int)Math.Round(
+                    (_effect.RimWidth * _effect.Refraction + _effect.BlurRadius * 3 + 8) * dpi.DpiScaleX));
+                int viewLeft = Math.Max(0, surfaceX - viewMargin);
+                int viewTop = Math.Max(0, surfaceY - viewMargin);
+                int viewRight = Math.Min(clipRight - clipLeft, surfaceX + width + viewMargin);
+                int viewBottom = Math.Min(clipBottom - clipTop, surfaceY + height + viewMargin);
+                int viewWidth = Math.Max(1, viewRight - viewLeft);
+                int viewHeight = Math.Max(1, viewBottom - viewTop);
+
+                // 这一拍的几何快照跟着请求一起进采样器：抓回的帧会带着它一起上传，
+                // 上传时再把它写进笔刷与着色器（帧与映射必须成对，不能拿当前几何去配旧帧）。
+                var geometry = new BackdropFrameGeometry(
+                    new Rect(viewLeft, viewTop, viewWidth, viewHeight),
+                    new Point(surfaceX - viewLeft, surfaceY - viewTop),
+                    new Point(viewWidth, viewHeight));
+
+                _sampler.Request(clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop,
+                    mask, sampleRect, geometry);
+
+                // 把工作线程已经抓好的帧（如果上一拍已完成）交给着色器。
+                if (_sampler.TryUpload(out BackdropFrameGeometry frame))
+                {
+                    ApplyFrameGeometry(frame);
+                    _screenBackdropActive = true;
+                    UpdateReading();
+                }
             }
             catch (InvalidOperationException)
             {
                 // 元素已被移出可视化树，停止采样。
                 _timer?.Stop();
             }
+        }
+
+        /// <summary>
+        /// 把「上传帧自带」的几何快照写进笔刷与着色器。
+        /// 帧与映射必须成对：形变时当前几何每帧都在变，而上行的帧是上一拍抓的；
+        /// 混用会让新几何去索引旧帧的位图/Viewbox，越界部分采样到空白 → 整块发黑闪一下。
+        /// </summary>
+        private void ApplyFrameGeometry(BackdropFrameGeometry frame)
+        {
+            if (_sampler == null || frame.Viewbox.Width <= 0 || frame.Viewbox.Height <= 0)
+            {
+                return;
+            }
+
+            _sampler.Brush.ViewboxUnits = BrushMappingMode.Absolute;
+            _sampler.Brush.Viewbox = frame.Viewbox;
+
+            _effect.BackdropOffset = frame.BackdropOffset;
+            _effect.BackdropSize = frame.BackdropSize;
+        }
+
+        /// <summary>
+        /// 04 着色 / 06 文字着色：按背景读数更新。
+        /// 墨色滞回：深墨→亮度 &lt; 0.47 切浅墨；浅墨→亮度 &gt; 0.53 切回深墨（glass.tsx read()）。
+        /// </summary>
+        private void UpdateReading()
+        {
+            if (_sampler == null)
+            {
+                return;
+            }
+
+            var (luminance, busyness) = _sampler.LastReading;
+            bool inkIsDark = _inkIsDark;
+            if (_style.AutoInk)
+            {
+                if (inkIsDark && luminance < LiquidGlassMaterial.InkSwitchToLightBelow)
+                {
+                    inkIsDark = false;
+                }
+                else if (!inkIsDark && luminance > LiquidGlassMaterial.InkSwitchToDarkAbove)
+                {
+                    inkIsDark = true;
+                }
+            }
+            else
+            {
+                inkIsDark = !_style.DarkGlass;
+            }
+
+            _inkIsDark = inkIsDark;
+            bool darkGlass = !inkIsDark;
+            if (_darken >= 0.5)
+            {
+                // 染色压黑后玻璃本身已接近黑色：着色参数与墨色统一按深色玻璃处理，保证文字可读。
+                darkGlass = true;
+            }
+
+            double tint = _style.AutoTint
+                ? LiquidGlassMaterial.AutoTint(busyness, darkGlass)
+                : _style.FixedTintAmount;
+
+            ApplyGlassState(darkGlass, tint);
+            ReadingChanged?.Invoke(new GlassReading(luminance, busyness, darkGlass, tint));
+        }
+
+        /// <summary>把视频材质参数写入着色器：浅色（白 6–22%，饱和 1.8，亮度 1.06）与深色（rgb(20,20,24) 16–38%，饱和 1.6，亮度 0.8）。</summary>
+        private void ApplyGlassState(bool darkGlass, double tint)
+        {
+            double sat = darkGlass ? LiquidGlassMaterial.DarkSaturate : LiquidGlassMaterial.LightSaturate;
+            double bri = darkGlass ? LiquidGlassMaterial.DarkBrightness : LiquidGlassMaterial.LightBrightness;
+            Color tintColor = darkGlass ? LiquidGlassMaterial.TintDarkColor : LiquidGlassMaterial.TintLightColor;
+            double rimA = darkGlass ? LiquidGlassMaterial.RimLightADark : LiquidGlassMaterial.RimLightALight;
+            double rimB = darkGlass ? LiquidGlassMaterial.RimLightBDark : LiquidGlassMaterial.RimLightBLight;
+
+            // 自动着色每帧随 busyness 连续变化，只有变化超过阈值才重推常量。
+            if (_stateApplied && _appliedDarkGlass == darkGlass && Math.Abs(_appliedTint - tint) < 0.002)
+            {
+                return;
+            }
+
+            _stateApplied = true;
+            _appliedDarkGlass = darkGlass;
+            _appliedTint = tint;
+
+            _effect.TintAmount = tint;
+            _effect.TintColor = tintColor;
+            _effect.Saturate = sat;
+            _effect.Brightness = bri;
+            _effect.RimLightA = rimA;
+            _effect.RimLightB = rimB;
+            _effect.InnerGlow = LiquidGlassMaterial.InnerGlowFactor * rimA;
+            _effect.UpdateLayout(_surface.ActualWidth, _surface.ActualHeight, GetDpiScale());
         }
 
         /// <summary>
@@ -442,12 +714,21 @@ namespace Pynelith.Glass.Effects
             return Math.Max(Grid, (size + Grid - 1) / Grid * Grid);
         }
 
-        /// <summary>
-        /// 形变动画期间的降载开关。
-        /// 分层窗口在 WPF 下走软件光栅化，玻璃的像素着色器是逐像素开销的大头；
-        /// 开启后玻璃层先按较低分辨率缓存再放大合成，逐帧着色面积降到约三分之一。
-        /// 动画结束必须关闭，否则静止画面会一直偏软。
-        /// </summary>
+        private void EnsureCaptureCapacity(int wantWidth, int wantHeight)
+        {
+            int width = QuantizeCaptureSize(wantWidth);
+            int height = QuantizeCaptureSize(wantHeight);
+
+            if (width <= _captureCapacityWidth && height <= _captureCapacityHeight)
+            {
+                return;
+            }
+
+            _captureCapacityWidth = Math.Max(_captureCapacityWidth, width);
+            _captureCapacityHeight = Math.Max(_captureCapacityHeight, height);
+        }
+
+        /// <summary>形变动画期间的降载开关（分层窗口在 WPF 下走软件光栅化）。</summary>
         public void SetFastMode(bool fast)
         {
             if (_disposed)
@@ -475,29 +756,12 @@ namespace Pynelith.Glass.Effects
             }
         }
 
-        /// <summary>光源方位 = 光标相对玻璃中心的方位角（跟手高光）。</summary>
-        private void UpdateLightAngle()
-        {
-            if (!_style.LightFollowsCursor)
-            {
-                return;
-            }
-
-            Point cursor = Mouse.GetPosition(_surface);
-            double dx = cursor.X - _surface.ActualWidth * 0.5;
-            double dy = cursor.Y - _surface.ActualHeight * 0.5;
-            _effect.LightAngle = Math.Atan2(dy, dx);
-        }
-
         #endregion
 
-        /// <summary>
-        /// 非采样模式的玻璃本体：斜向冷灰 → 近黑 → 暖灰。
-        /// 色相变化让边缘折射有东西可"掰"，比纯纵向渐变更像玻璃。
-        /// </summary>
+        /// <summary>非采样模式的默认玻璃本体（深色渐变）。</summary>
         private static Brush CreateStaticGlassBrush()
         {
-            return new LinearGradientBrush
+            var brush = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 0),
                 EndPoint = new Point(1, 1),
@@ -509,6 +773,8 @@ namespace Pynelith.Glass.Effects
                     new GradientStop(Color.FromRgb(0x1C, 0x12, 0x16), 1.0),
                 },
             };
+            brush.Freeze();
+            return brush;
         }
 
         private void OnTargetSizeChanged(object sender, SizeChangedEventArgs e) => SyncGeometry();
@@ -517,10 +783,19 @@ namespace Pynelith.Glass.Effects
         {
             _effect.UpdateLayout(_surface.ActualWidth, _surface.ActualHeight, GetDpiScale());
 
-            // 无屏幕采样时，输入就是元素自身的渐变：按 1:1 采样，
-            // 否则默认的抓屏尺寸/偏移会把渐变映射到错误的位置。
-            // 注意判定用的是"是否启用了采样"，而不是"是否已经抓到过帧"——
-            // 采样模式下第一帧还没回来时，BackdropOffset/Size 由采样定时器负责推送。
+            // 01 投影层 / 轮廓亮线层的圆角跟随胶囊形状
+            var corner = new CornerRadius(Math.Max(0, _effect.CornerRadius));
+            if (_shadowLayer != null)
+            {
+                _shadowLayer.CornerRadius = corner;
+            }
+
+            if (_hairlineLayer != null)
+            {
+                _hairlineLayer.CornerRadius = corner;
+            }
+
+            // 无屏幕采样时，输入就是元素自身的静态底图：按 1:1 采样。
             if (!_usesScreenBackdrop)
             {
                 double scale = GetDpiScale();
@@ -555,9 +830,29 @@ namespace Pynelith.Glass.Effects
             _surface.SizeChanged -= OnTargetSizeChanged;
             _target.Loaded -= OnTargetLoaded;
 
-            if (_injectedLayer != null && _target is Panel panel)
+            if (_target is Panel panel)
             {
-                panel.Children.Remove(_injectedLayer);
+                if (_shadowLayer != null)
+                {
+                    if (_shadowParent != null)
+                    {
+                        _shadowParent.Children.Remove(_shadowLayer);
+                    }
+                    else
+                    {
+                        panel.Children.Remove(_shadowLayer);
+                    }
+                }
+
+                if (_injectedLayer != null)
+                {
+                    panel.Children.Remove(_injectedLayer);
+                }
+
+                if (_hairlineLayer != null)
+                {
+                    panel.Children.Remove(_hairlineLayer);
+                }
             }
 
             if (_timer != null)

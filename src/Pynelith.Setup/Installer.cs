@@ -14,7 +14,12 @@ namespace Pynelith.Setup
     internal static class Installer
     {
         internal const string ProductName = "Pynelith";
-        internal const string VersionText = "beta0.4.1";
+
+        /// <summary>版本标记：beta 前缀 + 版本号。</summary>
+        internal const string VersionText = "beta0.5.0";
+
+        /// <summary>版本名称（约定格式 Pynelithxx.xx.xx）：Pynelithbeta0.5.0。</summary>
+        internal const string VersionName = ProductName + VersionText;
         internal const string AppExeName = "Pynelith.Island.exe";
         internal const string UninstallExeName = "uninstall.exe";
         // 载荷是压缩后的 zip（内含 Pynelith.Island.exe），把安装包从 ~150MB 压到 10MB 以内
@@ -107,6 +112,7 @@ namespace Pynelith.Setup
             string uninstallName = Path.GetFileNameWithoutExtension(UninstallExeName);
 
             if (!selfName.StartsWith("beta0.1.", StringComparison.OrdinalIgnoreCase)
+                && !selfName.StartsWith("Pynelithbeta", StringComparison.OrdinalIgnoreCase)
                 && !selfName.StartsWith("PynelithSetup", StringComparison.OrdinalIgnoreCase)
                 && !selfName.Equals(uninstallName, StringComparison.OrdinalIgnoreCase))
             {

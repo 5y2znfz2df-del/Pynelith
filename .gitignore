@@ -50,3 +50,9 @@ src/Pynelith.Island/Plugins/
 # OS 垃圾文件
 Thumbs.db
 .DS_Store
+
+# 本地临时 / 草稿目录（不入库）
+.trae/
+.uploads/
+frae/
+存档数据/

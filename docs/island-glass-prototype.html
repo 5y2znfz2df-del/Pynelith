@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pynelith · 灵动岛液态玻璃材质规范</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --ink: #f2f4f8;
+    --ink-2: rgba(242,244,248,.62);
+    --ink-3: rgba(242,244,248,.38);
+    --radius-card: 34px;
+  }
+
+  body {
+    min-height: 100vh;
+    background: #0a0b0e;
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+                 "PingFang SC", "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 56px 28px 72px;
+    gap: 40px;
+  }
+
+  /* ---------- 页面标题 ---------- */
+  .head { text-align: center; max-width: 720px; }
+  .head h1 { font-size: 24px; font-weight: 600; letter-spacing: -.4px; }
+  .head p {
+    margin-top: 10px; font-size: 13px; line-height: 1.7; color: var(--ink-3);
+    letter-spacing: .1px;
+  }
+
+  /* ---------- 两个状态并排 ---------- */
+  .stage { display: flex; gap: 56px; flex-wrap: wrap; justify-content: center; }
+  .unit { width: 360px; display: flex; flex-direction: column; gap: 18px; }
+
+  /* 桌面背景：用于检验模糊与折射，颜色分布刻意靠近岛体边缘 */
+  .screen {
+    position: relative;
+    width: 360px;
+    height: 470px;
+    border-radius: 44px;
+    overflow: hidden;
+    isolation: isolate;
+    background:
+      radial-gradient(120% 90% at 18% 8%, #1b2b57 0%, transparent 58%),
+      radial-gradient(100% 80% at 84% 18%, #5b2a6b 0%, transparent 52%),
+      radial-gradient(120% 92% at 50% 108%, #0f4a52 0%, transparent 58%),
+      linear-gradient(168deg, #0b1020 0%, #0a0d14 62%, #07090d 100%);
+    box-shadow:
+      0 0 0 1px rgba(255,255,255,.09),
+      0 40px 90px -40px rgba(0,0,0,.9);
+  }
+
+  /* 背景上的彩色光斑与细线，让玻璃的模糊 / 偏移 / 色散可被肉眼验证 */
+  .screen::before {
+    content: "";
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(closest-side, rgba(255,138,86,.85), transparent 70%) 12% 26% / 150px 150px no-repeat,
+      radial-gradient(closest-side, rgba(94,196,255,.80), transparent 70%) 86% 30% / 132px 132px no-repeat,
+      radial-gradient(closest-side, rgba(180,118,255,.75), transparent 70%) 72% 74% / 168px 168px no-repeat,
+      radial-gradient(closest-side, rgba(80,255,196,.55), transparent 70%) 22% 82% / 120px 120px no-repeat;
+    filter: blur(10px) saturate(115%);
+    opacity: .92;
+  }
+
+  /* 网格线：检验折射偏移是否真的让线条错位 */
+  .screen::after {
+    content: "";
+    position: absolute; inset: 0;
+    background-image:
+      repeating-linear-gradient(90deg, rgba(255,255,255,.16) 0 1px, transparent 1px 26px),
+      repeating-linear-gradient(0deg, rgba(255,255,255,.10) 0 1px, transparent 1px 26px);
+    mask-image: linear-gradient(180deg, rgba(0,0,0,.85), rgba(0,0,0,.22) 62%, transparent 88%);
+    opacity: .5;
+  }
+
+  /* 屏幕内的小字（不参与玻璃，验证前景清晰度） */
+  .screen-copy {
+    position: absolute; left: 0; right: 0; bottom: 34px;
+    text-align: center; font-size: 11px; letter-spacing: .2px; color: rgba(255,255,255,.3);
+    z-index: 1;
+  }
+
+  /* ---------- 锚点：顶部药丸挖孔 ---------- */
+  .notch {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    width: 124px; height: 34px; border-radius: 17px;
+    background: #000;
+    box-shadow: 0 0 0 .5px rgba(255,255,255,.10);
+    z-index: 3;
+  }
+  /* 相机点，说明这是硬件挖孔 */
+  .notch::after {
+    content: ""; position: absolute; right: 15px; top: 50%; transform: translateY(-50%);
+    width: 7px; height: 7px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #2c3a52, #05070b 70%);
+    box-shadow: inset 0 0 0 .5px rgba(255,255,255,.12);
+  }
+
+  /* ---------- 卡片几何（两模式共用） ---------- */
+  .island {
+    position: absolute;
+    top: 10px; left: 50%; transform: translateX(-50%);
+    width: 312px;
+    border-radius: var(--radius-card);
+    padding: 18px 18px 16px;
+    z-index: 4;
+    overflow: hidden;
+    isolation: isolate;
+  }
+
+  /* 内容：全部居中，间距按 HIG 的 4pt 栅格 */
+  .row {
+    display: flex; align-items: center; justify-content: center;
+    gap: 12px;
+  }
+  .art {
+    width: 54px; height: 54px; border-radius: 13px; flex: none;
+    background:
+      radial-gradient(circle at 30% 22%, #ffb27a, transparent 58%),
+      radial-gradient(circle at 78% 76%, #7a5cff, transparent 62%),
+      linear-gradient(150deg, #ff5f6d, #2b1055 82%);
+    box-shadow:
+      0 6px 16px -6px rgba(0,0,0,.7),
+      inset 0 0 0 .5px rgba(255,255,255,.24);
+  }
+  .meta { min-width: 0; flex: 1; }
+  .meta .t {
+    font-size: 15px; font-weight: 600; letter-spacing: -.15px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .meta .s {
+    margin-top: 3px; font-size: 12.5px; font-weight: 400;
+    color: var(--ink-2); letter-spacing: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* 进度条 */
+  .seek { margin-top: 14px; }
+  .track {
+    position: relative; height: 3px; border-radius: 1.5px;
+    background: rgba(255,255,255,.18); overflow: hidden;
+  }
+  .track i {
+    position: absolute; inset: 0 auto 0 0; width: 42%;
+    border-radius: 1.5px; background: rgba(255,255,255,.92);
+  }
+  .times {
+    display: flex; justify-content: space-between;
+    margin-top: 6px; font-size: 10.5px; color: var(--ink-3);
+    font-variant-numeric: tabular-nums; letter-spacing: .2px;
+  }
+
+  /* 控制区 */
+  .controls {
+    margin-top: 14px;
+    display: flex; align-items: center; justify-content: center; gap: 26px;
+  }
+  .ctl {
+    width: 30px; height: 30px; display: grid; place-items: center;
+    color: rgba(255,255,255,.86);
+  }
+  .ctl svg { width: 20px; height: 20px; }
+  .play {
+    width: 46px; height: 46px; border-radius: 23px;
+    display: grid; place-items: center; color: #fff;
+    background: rgba(255,255,255,.16);
+    box-shadow:
+      inset 0 0 0 .5px rgba(255,255,255,.30),
+      0 8px 18px -10px rgba(0,0,0,.8);
+  }
+  .play svg { width: 17px; height: 17px; margin-left: 1px; }
+
+  /* 底部状态行：律动条 + 输出设备 */
+  .foot {
+    margin-top: 14px;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    font-size: 10.5px; color: var(--ink-3); letter-spacing: .2px;
+  }
+  .wave { display: flex; align-items: center; gap: 2.5px; height: 12px; }
+  .wave i {
+    width: 2.5px; border-radius: 1.25px; background: currentColor;
+    animation: bob 1.05s ease-in-out infinite;
+  }
+  .wave i:nth-child(1) { height: 5px; animation-delay: -.15s; }
+  .wave i:nth-child(2) { height: 11px; animation-delay: -.45s; }
+  .wave i:nth-child(3) { height: 7px; animation-delay: -.75s; }
+  .wave i:nth-child(4) { height: 9px; animation-delay: -.30s; }
+  @keyframes bob { 0%,100% { transform: scaleY(.45); } 50% { transform: scaleY(1); } }
+  @media (prefers-reduced-motion: reduce) { .wave i { animation: none; } }
+
+  /* =====================================================================
+     材质 A · 高性能液态玻璃
+     分层：1 高斯模糊底  2 磨砂颗粒  3 折射偏移  4 色散  5 菲涅尔边缘  6 内高光
+     关键约束：任何一层都不使用实心不透明填充，最厚也只有 alpha .46
+     ===================================================================== */
+  .island--glass {
+    background:
+      linear-gradient(158deg,
+        rgba(255,255,255,.20) 0%,
+        rgba(255,255,255,.09) 26%,
+        rgba(255,255,255,.05) 52%,
+        rgba(255,255,255,.11) 78%,
+        rgba(255,255,255,.17) 100%),
+      rgba(24,26,32,.42);
+    -webkit-backdrop-filter: blur(36px) saturate(200%) brightness(1.05);
+    backdrop-filter: blur(36px) saturate(200%) brightness(1.05);
+    box-shadow:
+      0 30px 60px -26px rgba(0,0,0,.72),
+      0 6px 18px -10px rgba(0,0,0,.55),
+      inset 0 1px 0 rgba(255,255,255,.34),
+      inset 0 -1px 0 rgba(255,255,255,.08);
+  }
+
+  /* 磨砂颗粒：模拟真实玻璃表面的细粗糙度，避免"塑料感" */
+  .island--glass .frost {
+    position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    opacity: .16; mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.82' numOctaves='3' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='120' height='120' filter='url(%23n)' opacity='.55'/></svg>");
+  }
+
+  /* 光线折射偏移：亮部沿左上、暗部沿右下，产生"玻璃有厚度"的错觉 */
+  .island--glass .refract {
+    position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    background:
+      radial-gradient(135% 88% at 6% -14%, rgba(255,255,255,.26), transparent 54%),
+      radial-gradient(120% 80% at 96% 112%, rgba(140,190,255,.20), transparent 58%);
+    mix-blend-mode: screen;
+    opacity: .9;
+  }
+
+  /* 色散：左右边缘各一条相反色相的极细高光，只在 1px 内可见 */
+  .island--glass .disperse {
+    position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    box-shadow:
+      inset 1.2px 0 0 rgba(255,116,116,.30),
+      inset -1.2px 0 0 rgba(112,206,255,.30),
+      inset 0 1.2px 0 rgba(255,236,176,.20);
+    mix-blend-mode: screen;
+  }
+
+  /* 菲涅尔边缘反光：沿轮廓一圈的亮度渐变（上强、侧弱、下回光） */
+  .island--glass .fresnel {
+    position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    padding: 1px;
+    background: linear-gradient(146deg,
+      rgba(255,255,255,.92) 0%,
+      rgba(255,255,255,.30) 16%,
+      rgba(255,255,255,.03) 38%,
+      rgba(255,255,255,0) 58%,
+      rgba(255,255,255,.22) 82%,
+      rgba(255,255,255,.62) 100%);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+
+  /* =====================================================================
+     材质 B · 兼容 fallback
+     仅：半透明底 + 轻度模糊 + 1px 描边，无折射、无色散、无颗粒
+     ===================================================================== */
+  .island--flat {
+    background: rgba(30,32,38,.78);
+    -webkit-backdrop-filter: blur(11px) saturate(118%);
+    backdrop-filter: blur(11px) saturate(118%);
+    box-shadow:
+      0 26px 52px -26px rgba(0,0,0,.7),
+      inset 0 0 0 .5px rgba(255,255,255,.14);
+  }
+
+  /* ---------- 状态标注 ---------- */
+  .caption { display: flex; flex-direction: column; gap: 9px; padding: 0 4px; }
+  .caption .name {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13.5px; font-weight: 600; letter-spacing: -.1px;
+  }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+  .dot--on { background: #34c759; box-shadow: 0 0 8px rgba(52,199,89,.75); }
+  .dot--off { background: #8e8e93; }
+  .spec { display: flex; flex-wrap: wrap; gap: 6px; }
+  .spec span {
+    font-size: 10.5px; letter-spacing: .1px; padding: 4px 8px; border-radius: 7px;
+    color: var(--ink-3); background: rgba(255,255,255,.055);
+    box-shadow: inset 0 0 0 .5px rgba(255,255,255,.07);
+  }
+  .caption p { font-size: 11.5px; line-height: 1.68; color: var(--ink-3); }
+
+  .footnote {
+    max-width: 760px; font-size: 11.5px; line-height: 1.8; color: rgba(255,255,255,.30);
+    text-align: center; border-top: 1px solid rgba(255,255,255,.07); padding-top: 26px;
+  }
+  .footnote b { color: rgba(255,255,255,.52); font-weight: 500; }
+</style>
+</head>
+<body>
+
+  <header class="head">
+    <h1>灵动岛 · 液态玻璃材质规范</h1>
+    <p>锚点为顶部药丸挖孔，展开后连续圆角、内容居中。两种渲染档位使用同一套版式，仅材质层不同。</p>
+  </header>
+
+  <div class="stage">
+
+    <!-- ============ 高性能模式 ============ -->
+    <section class="unit">
+      <div class="screen">
+        <div class="notch"></div>
+
+        <div class="island island--glass">
+          <span class="frost"></span>
+          <span class="refract"></span>
+          <span class="disperse"></span>
+          <span class="fresnel"></span>
+
+          <div class="row">
+            <div class="art"></div>
+            <div class="meta">
+              <div class="t">Snooze</div>
+              <div class="s">SZA · SOS</div>
+            </div>
+          </div>
+
+          <div class="seek">
+            <div class="track"><i></i></div>
+            <div class="times"><span>1:24</span><span>−2:16</span></div>
+          </div>
+
+          <div class="controls">
+            <span class="ctl">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.8h2.1v12.4H7z"/><path d="M19.2 6.1v11.8c0 .8-.9 1.3-1.5.8L10.4 13c-.5-.4-.5-1.1 0-1.5l7.3-5.7c.6-.5 1.5 0 1.5.8z"/></svg>
+            </span>
+            <span class="play">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.4 4.9c0-1 1.1-1.6 1.9-1.1l9.4 6.3c.8.5.8 1.7 0 2.2l-9.4 6.3c-.8.5-1.9-.1-1.9-1.1z"/></svg>
+            </span>
+            <span class="ctl">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M14.9 5.8H17v12.4h-2.1z"/><path d="M4.8 6.1v11.8c0 .8.9 1.3 1.5.8l7.3-5.7c.5-.4.5-1.1 0-1.5L6.3 5.3c-.6-.5-1.5 0-1.5.8z"/></svg>
+            </span>
+          </div>
+
+          <div class="foot">
+            <span class="wave"><i></i><i></i><i></i><i></i></span>
+            <span>MacBook Pro 扬声器</span>
+          </div>
+        </div>
+
+        <div class="screen-copy">桌面背景 · 检验模糊 / 折射 / 色散</div>
+      </div>
+
+      <div class="caption">
+        <div class="name"><span class="dot dot--on"></span>高性能模式</div>
+        <div class="spec"><span>blur 36px</span><span>saturate 200%</span><span>折射偏移</span><span>微弱色散</span><span>菲涅尔边缘</span><span>磨砂颗粒</span></div>
+        <p>完整链路：高斯模糊 → 磨砂粗糙度 → 折射偏移 → 1px 色散 → 菲涅尔轮廓高光。底色 alpha 上限 .46，任何位置都不出现实心不透明块。</p>
+      </div>
+    </section>
+
+    <!-- ============ 兼容 fallback ============ -->
+    <section class="unit">
+      <div class="screen">
+        <div class="notch"></div>
+
+        <div class="island island--flat">
+          <div class="row">
+            <div class="art"></div>
+            <div class="meta">
+              <div class="t">Snooze</div>
+              <div class="s">SZA · SOS</div>
+            </div>
+          </div>
+
+          <div class="seek">
+            <div class="track"><i></i></div>
+            <div class="times"><span>1:24</span><span>−2:16</span></div>
+          </div>
+
+          <div class="controls">
+            <span class="ctl">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.8h2.1v12.4H7z"/><path d="M19.2 6.1v11.8c0 .8-.9 1.3-1.5.8L10.4 13c-.5-.4-.5-1.1 0-1.5l7.3-5.7c.6-.5 1.5 0 1.5.8z"/></svg>
+            </span>
+            <span class="play">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.4 4.9c0-1 1.1-1.6 1.9-1.1l9.4 6.3c.8.5.8 1.7 0 2.2l-9.4 6.3c-.8.5-1.9-.1-1.9-1.1z"/></svg>
+            </span>
+            <span class="ctl">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M14.9 5.8H17v12.4h-2.1z"/><path d="M4.8 6.1v11.8c0 .8.9 1.3 1.5.8l7.3-5.7c.5-.4.5-1.1 0-1.5L6.3 5.3c-.6-.5-1.5 0-1.5.8z"/></svg>
+            </span>
+          </div>
+
+          <div class="foot">
+            <span class="wave"><i></i><i></i><i></i><i></i></span>
+            <span>MacBook Pro 扬声器</span>
+          </div>
+        </div>
+
+        <div class="screen-copy">桌面背景 · 仅保留半透明与轻度模糊</div>
+      </div>
+
+      <div class="caption">
+        <div class="name"><span class="dot dot--off"></span>兼容 fallback 模式</div>
+        <div class="spec"><span>blur 11px</span><span>saturate 118%</span><span>无折射</span><span>无色散</span><span>1px 描边</span></div>
+        <p>移除折射与色散层，只保留半透明底、轻度模糊与 0.5px 描边。版式、间距、字号与高性能模式完全一致，仅材质降级。</p>
+      </div>
+    </section>
+
+  </div>
+
+  <div class="footnote">
+    <b>版式基线</b>：卡片内边距 18px，连续圆角 34px，封面 54px / 圆角 13px，标题 15px Semibold，副标题 12.5px Regular，
+    时间 10.5px 等宽数字，主播放键 46px 直径，控制间距 26px —— 全部落在 4pt 栅格上。
+  </div>
+
+</body>
+</html>

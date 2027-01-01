@@ -9,7 +9,7 @@ namespace Pynelith.Island.Services.Plugins
     /// 注入给插件的宿主上下文。
     /// 插件只通过这里读写数据，拿不到宿主窗口、服务或配置文件，保证低耦合与隔离。
     /// </summary>
-    internal sealed class PluginHostContext : IPluginHost, IInteractiveHost
+    internal sealed class PluginHostContext : IPluginHost, IInteractiveHost, IBlobIndicatorHost
     {
         private readonly PluginManager _manager;
         private readonly PluginDescriptor _descriptor;
@@ -64,6 +64,38 @@ namespace Pynelith.Island.Services.Plugins
             return handler == null
                 ? Task.FromResult<string?>(null)
                 : handler(title, body, timeoutSeconds, cancellationToken);
+        }
+
+        /// <summary>请求融球提示；融球总开关关闭时返回 false，插件只需静默忽略。</summary>
+        public bool ShowBlob(
+            BlobNoticeKind kind,
+            BlobNoticeTone tone,
+            BlobNoticeGlyph glyph,
+            string hint,
+            int seconds)
+        {
+            if (!_manager.BlobEnabled)
+            {
+                return false;
+            }
+
+            _manager.RaisePluginBlob(
+                _descriptor,
+                new PluginBlobEventArgs(_descriptor, true, kind, tone, glyph, hint ?? string.Empty, seconds));
+            return true;
+        }
+
+        /// <summary>收起指定类别的融球。</summary>
+        public void HideBlob(BlobNoticeKind kind)
+        {
+            if (!_manager.BlobEnabled)
+            {
+                return;
+            }
+
+            _manager.RaisePluginBlob(
+                _descriptor,
+                new PluginBlobEventArgs(_descriptor, false, kind, BlobNoticeTone.Blue, BlobNoticeGlyph.Bell, string.Empty, 0));
         }
     }
 }

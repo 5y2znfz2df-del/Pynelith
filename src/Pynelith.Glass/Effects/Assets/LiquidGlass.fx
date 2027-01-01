@@ -1,45 +1,79 @@
-// LiquidGlass.fx — 1:1 移植自 C:\GitHub\liquid-glass-rs\src\main.rs 的 LIQUID_SKSL
+// LiquidGlass.fx — 液态玻璃（视频《我复刻了真正的液态玻璃！》六层材质）
 //
-// 真正的液态玻璃：
-//   1. 背景**完全不模糊**，直接采样桌面像素（清晰可见）；
-//   2. 圆角矩形 SDF，边缘带内按 bezel 曲率求法线；
-//   3. 真实折射（refract + IOR），位移量 = thickness × (0.35 + 0.65·band)；
-//   4. RGB 色散；
-//   5. 竖向渐变染色（上端近黑 → 下端蓝灰）；
-//   6. 边缘带镜面高光 + 1.8px 轮廓（先压暗再叠亮）；
-//   7. 录屏兼容（Composite.x=1）：内部只输出染色 alpha，让窗口透出真实桌面，
-//      边缘折射带仍保持不透明 —— 与采样模式的合成结果一致。
+// 逐层对应视频 / @myna/liquidglass 0.3.0 的 lens.ts + styles.css：
+//   01 投影      : 由宿主 WPF 图层绘制（0 0 0 .5px rgba(0,0,0,.06), 0 6px 24px rgba(0,0,0,.08)）
+//   02 模糊与提亮: blur(2px) saturate(1.8) brightness(1.06)；深色 saturate(1.6) brightness(0.8)
+//   03 边缘折射  : offset = -n * refraction * rim * (1 - d/rim)^falloff - magnify * delta
+//                  红 1+dispersion / 绿 1 / 蓝 1-dispersion（±15%）
+//   04 着色      : 半透明颜色；透明度按背景 busyness 自动在 6%–22%（浅）/16%–38%（深）间变化
+//   04b 染色程度 : 在保留折射/模糊/内发光/边缘亮线的前提下把玻璃压暗成黑色（0..85%）
+//   05 边缘光    : 左上亮线 + 右下柔线（inset 1.5px 1.5px 1px -1px）+ 左上内发光（径向 30%）
+//   05b Fresnel  : 可选边缘 Fresnel 高光（c11.x，0 = 关闭；默认关闭以保持视频原版材质）
+//   06 文字着色  : 由宿主按背景平均亮度 0.47/0.53 滞回切换墨色（着色器不含文字）
+//
 // 编译: fxc /T ps_3_0 /E main /Fo LiquidGlass.gshader LiquidGlass.fx
 
 float2 Resolution     : register(c0);  // 元素尺寸（物理像素）
-float2 Center         : register(c1);  // 玻璃中心（元素内坐标）
-float4 Shape          : register(c2);  // x=corner y=bezel z=thickness w=ior
-float4 Optics         : register(c3);  // x=dispersion y=lightAngle z=tintAmount w=surfaceOpacity
-float4 TintTop        : register(c4);  // 渐变上端（近黑）
-float4 TintBottom     : register(c5);  // 渐变下端（蓝灰）
+float2 Center         : register(c1);  // 玻璃中心（元素内坐标，物理像素）
+float4 Shape          : register(c2);  // x=corner(px) y=rim(px)
+float4 Lens           : register(c3);  // x=refraction y=falloff z=magnify w=dispersion
+float4 Filter         : register(c4);  // x=blur(px) y=saturate z=brightness w=tintAlpha
+float4 TintColor      : register(c5);  // rgb=着色颜色
 float2 BackdropSize   : register(c6);  // 抓屏图像尺寸
 float2 BackdropOffset : register(c7);  // 元素原点在抓屏图中的偏移
-float4 Composite      : register(c8);  // x=内部染色权重（0=整块折射画面，1=内部透出真实桌面）
+float4 Rim            : register(c8);  // x=rimA y=rimB z=innerGlow(0.3*rimA)
+float4 Extra          : register(c9);  // x=DPI 缩放 y=surfaceOpacity
+float4 Darken         : register(c10); // x=染色程度（黑色叠加 alpha，最大 0.85）
+float4 Edge           : register(c11); // x=Fresnel 边缘强度 0..1（0 = 关闭，退回视频原版材质）
 
 sampler InputSampler : register(s0);
 
-/// 圆角矩形有符号距离场
+/// 圆角矩形有符号距离场（<=0 在内部）
 float sdRoundRect(float2 p, float2 halfSize, float r)
 {
     float2 q = abs(p) - halfSize + r;
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float SceneD(float2 p)
-{
-    return sdRoundRect(p, Resolution * 0.5, Shape.x);
-}
-
-/// 采样抓屏背景：coord 是窗口内坐标，加上抓屏余量偏移后映射到图像 uv。
-/// 背景不做任何模糊 —— 这是与"亚克力"的本质区别。
+/// 采样抓屏背景：coord 是元素内物理像素坐标，加抓屏偏移后映射到图像 uv。
 float3 SampleBackdrop(float2 coord)
 {
-    return tex2D(InputSampler, (coord + BackdropOffset) / max(BackdropSize, float2(1.0, 1.0))).rgb;
+    float2 uv = (coord + BackdropOffset) / max(BackdropSize, float2(1.0, 1.0));
+    return tex2D(InputSampler, saturate(uv)).rgb;
+}
+
+/// 5 抽头十字高斯（σ = 2px CSS），近似 CSS blur(2px)。
+float3 SampleBackdropBlur(float2 coord, float sigma)
+{
+    float k = 1.3333 * sigma;
+    float3 c0 = SampleBackdrop(coord);
+    float3 c1 = SampleBackdrop(coord + float2(k, 0.0));
+    float3 c2 = SampleBackdrop(coord - float2(k, 0.0));
+    float3 c3 = SampleBackdrop(coord + float2(0.0, k));
+    float3 c4 = SampleBackdrop(coord - float2(0.0, k));
+    return c0 * 0.377 + (c1 + c2 + c3 + c4) * 0.1557;
+}
+
+/// CSS saturate() + brightness()。
+float3 ApplyFilter(float3 c, float sat, float bri)
+{
+    float l = dot(c, float3(0.213, 0.715, 0.072));
+    c = lerp(float3(l, l, l), c, sat);
+    return c * bri;
+}
+
+/// 单个通道：先按该通道的色散倍率位移，再在位移后的位置取模糊样本。
+float SampleChannel(float2 coord, float2 offset, float gain, float sigma, int channel)
+{
+    float k = 1.3333 * sigma;
+    float2 o = offset * gain;
+    float3 c0 = SampleBackdrop(coord + o);
+    float3 c1 = SampleBackdrop(coord + o + float2(k, 0.0));
+    float3 c2 = SampleBackdrop(coord + o - float2(k, 0.0));
+    float3 c3 = SampleBackdrop(coord + o + float2(0.0, k));
+    float3 c4 = SampleBackdrop(coord + o - float2(0.0, k));
+    float3 sum = c0 * 0.377 + (c1 + c2 + c3 + c4) * 0.1557;
+    return channel == 0 ? sum.r : (channel == 1 ? sum.g : sum.b);
 }
 
 float4 main(float2 uv : TEXCOORD) : COLOR
@@ -47,116 +81,99 @@ float4 main(float2 uv : TEXCOORD) : COLOR
     float2 coord = uv * Resolution;
     float2 local = coord - Center;
 
-    float d = SceneD(local);
-    if (d > 0.0)
+    float2 halfSize = Resolution * 0.5;
+    float half = min(halfSize.x, halfSize.y);
+    float r = min(max(Shape.x, 0.0), half);
+    float rim = min(max(Shape.y, 0.0), half);
+
+    float outside = sdRoundRect(local, halfSize, r);
+    if (outside > 0.0)
     {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
 
-    float inward = -d;
-    float band = saturate(inward / max(Shape.y, 0.001));
+    // d = 到圆角矩形边缘的内向距离（与 lens.ts 完全一致）
+    float d = max(0.0, -outside);
 
-    // 法线：只有边缘带需要；用前向差分（2 次 SDF），退化时回退到矩形解析方向。
-    float2 g = float2(0.0, 1.0);
-    if (band < 1.0)
+    // 法线：来自更圆的副本，圆角处过渡平滑（lens.ts createLensMap）
+    float rn = min(max(r, rim), half);
+    float ax = abs(local.x);
+    float ay = abs(local.y);
+    float nx0 = ax - (halfSize.x - rn);
+    float ny0 = ay - (halfSize.y - rn);
+    float2 n;
+    if (nx0 > 0.0 && ny0 > 0.0)
     {
-        float2 grad = float2(
-            SceneD(local + float2(1.0, 0.0)) - d,
-            SceneD(local + float2(0.0, 1.0)) - d);
-        float glen = length(grad);
-        float2 gRect = normalize(local / max(Resolution * 0.5, float2(1.0, 1.0)) + float2(1e-5, 1e-5));
-        g = glen > 0.002 ? grad / glen : gRect;
+        float l = length(float2(nx0, ny0));
+        n = float2(nx0, ny0) / max(l, 1e-6);
     }
-
-    // 边缘斜率 → 3D 法线 → 折射
-    float u = 1.0 - band;
-    float slope = band < 1.0
-        ? (2.0 * u * u * u) / sqrt(max(1.0 - u * u * u * u, 0.0001))
-        : 0.0;
-    float3 normal = normalize(float3(g * slope, 1.0));
-
-    float3 incident = float3(0.0, 0.0, -1.0);
-    float3 ray = refract(incident, normal, 1.0 / max(Shape.w, 1.0001));
-
-    float2 shift = float2(0.0, 0.0);
-    if (ray.z < -0.0001)
+    else if (nx0 > ny0)
     {
-        shift = (ray.xy / -ray.z) * Shape.z * (0.35 + 0.65 * band);
-    }
-
-    // 背景采样（含色散：RGB 三通道不同位移）
-    float3 glass;
-    if (Optics.x < 0.001)
-    {
-        glass = SampleBackdrop(coord + shift);
+        n = float2(1.0, 0.0);
     }
     else
     {
-        glass = float3(
-            SampleBackdrop(coord + shift * (1.0 + Optics.x)).r,
-            SampleBackdrop(coord + shift).g,
-            SampleBackdrop(coord + shift * (1.0 - Optics.x)).b);
+        n = float2(0.0, 1.0);
     }
+    n.x *= (local.x < 0.0 ? -1.0 : 1.0);
+    n.y *= (local.y < 0.0 ? -1.0 : 1.0);
 
-    // 竖向渐变染色：上端近黑，下端偏蓝灰
-    float gy = saturate((local.y + Resolution.y * 0.5) / max(Resolution.y, 1.0));
-    float4 tint = lerp(TintTop, TintBottom, gy);
-    glass = lerp(glass, tint.rgb, Optics.z);
+    // 03 边缘折射：offset = refraction * rim * (1 - d/rim)^falloff，再加中心放大
+    float m = d < rim ? Lens.x * rim * pow(saturate(1.0 - d / max(rim, 0.001)), Lens.y) : 0.0;
+    float2 offset = float2(-n.x * m - Lens.z * local.x, -n.y * m - Lens.z * local.y);
 
-    // 边缘镜面高光：只贴着边缘的一道很窄的光斑（四次方衰减，约 2–3px）
-    float2 lightDir = float2(cos(Optics.y), sin(Optics.y));
-    float edge = 1.0 - band;
-    float spec = pow(max(dot(g, lightDir), 0.0), 14.0) * pow(edge, 4.0);
-    glass += spec * 0.34;
-
-    // Fresnel 边缘反射：法线越侧向反射越强。
-    // 深色/纯色背景下折射没有信息可"掰"，靠这圈冷调窄光才能读出玻璃厚度。
-    // 两种模式共用同一项，观感一致。
-    float fresnel = pow(1.0 - saturate(normal.z), 3.0);
-    glass += fresnel * 0.10 * float3(0.85, 0.92, 1.0);
-
-    // 轮廓：只保留 1.2px 的细边，顶部最亮、腰身与底部几乎消失；
-    // 先压暗一道（白底上才看得见），再按方位叠高光。
-    float rim = 1.0 - smoothstep(0.0, 1.2, inward);
-    float topness = pow(saturate(0.5 - g.y * 0.5), 2.2);
-    glass *= 1.0 - rim * 0.10;
-    glass += rim * (0.02 + 0.16 * topness);
-
-    float coverage = 1.0 - smoothstep(-1.0, 0.0, d);
-
-    // 表面整体不透明度：采样模式为 1（完全由折射画面构成）。
-    float opacity = saturate(Optics.w);
-    if (opacity <= 0.001)
+    // 02 模糊与提亮 + 03 色散（红 1+d，绿 1，蓝 1-d）
+    float sigma = max(Filter.x, 0.0);
+    float disp = Lens.w;
+    float3 glass;
+    if (disp < 0.001)
     {
-        opacity = 1.0;
+        glass = SampleBackdropBlur(coord + offset, sigma);
+    }
+    else
+    {
+        glass.r = SampleChannel(coord, offset, 1.0 + disp, sigma, 0);
+        glass.g = SampleChannel(coord, offset, 1.0, sigma, 1);
+        glass.b = SampleChannel(coord, offset, 1.0 - disp, sigma, 2);
+    }
+    glass = ApplyFilter(glass, Filter.y, Filter.z);
+
+    // 04 着色：半透明着色颜色，alpha 由宿主按背景 busyness 自动给出
+    glass = lerp(glass, TintColor.rgb, saturate(Filter.w));
+
+    // 04b 染色程度：在保留折射 / 模糊 / 内发光 / 边缘亮线的前提下把玻璃压向黑色（最大 85% 黑）
+    glass = lerp(glass, float3(0.0, 0.0, 0.0), saturate(Darken.x));
+
+    // 05 边缘光（内发光）：radial-gradient(at 0 0, rgba(255,255,255,0.3*rimA), transparent 55%)
+    float2 cornerDist = coord;
+    float farDist = length(Resolution);
+    float glow = Rim.z * saturate(1.0 - length(cornerDist) / max(farDist * 0.55, 1e-3));
+    glass = lerp(glass, float3(1.0, 1.0, 1.0), saturate(glow));
+
+    // 05 边缘光（亮线）：inset 1.5px 1.5px 1px -1px（左上）与 -1.5px -1.5px 1px -1px（右下）
+    float s = max(Extra.x, 0.001);           // 1 CSS px 的物理像素数
+    float off = 1.5 * s;
+    float spread = 1.0 * s;
+    float rr = max(r + spread, 0.0);
+    float2 holeHalf = halfSize + spread;
+    float sigmaEdge = 0.5 * s;               // CSS blur(1px) → σ = 0.5px
+    float sdTL = sdRoundRect(local - float2(off, off), holeHalf, rr);
+    float sdBR = sdRoundRect(local + float2(off, off), holeHalf, rr);
+    float covTL = smoothstep(-sigmaEdge, sigmaEdge, sdTL);
+    float covBR = smoothstep(-sigmaEdge, sigmaEdge, sdBR);
+    float rimAlpha = saturate(covTL * Rim.x + covBR * Rim.y);
+    glass = lerp(glass, float3(1.0, 1.0, 1.0), rimAlpha);
+
+    // 05b Fresnel 边缘：越贴近轮廓越亮、迎光侧（左上）更强；强度 0 时完全关闭（默认）。
+    if (Edge.x > 0.001)
+    {
+        float fres = pow(saturate(1.0 - d / max(rim * 1.5, 1e-3)), 3.0);
+        float lit = 0.35 + 0.65 * saturate(dot(n, float2(-0.7071, -0.7071)));
+        glass = lerp(glass, float3(1.0, 1.0, 1.0), saturate(fres * lit * Edge.x * 0.35));
     }
 
-    // 录屏兼容模式：内部不做不透明覆盖，只叠一层染色，真实桌面由窗口自身透出。
-    // 合成结果 = desk*(1-tint) + tint*tint，与采样模式的 lerp(desk, tint, tint) 完全一致。
-    float tintWeight = saturate(Composite.x);
-    float interiorAlpha = lerp(1.0, saturate(Optics.z), tintWeight);
-    float3 interiorColor = lerp(glass, tint.rgb, tintWeight);
-
-    // 展开面板分区（Composite.y）：上部 3/4 黑玻璃，下部 1/4 清玻璃。
-    // 清玻璃区压到低透明度，但仍输出折射画面；边缘保留一半亮度的细高光当边框。
-    float split = saturate(Composite.y);
-    float clearRegion = smoothstep(0.62, 0.82, gy) * split;   // 下部约 1/4，长渐变过渡
-    float blackRegion = split * (1.0 - clearRegion);
-
-    // 上半区压成黑色玻璃：保留少量折射画面，其余用染色盖住
-    float3 blackGlass = lerp(glass, tint.rgb, 0.78);
-    float3 innerColor = lerp(interiorColor, blackGlass, blackRegion);
-    float innerAlpha = lerp(interiorAlpha, 1.0, blackRegion);
-
-    // 折射带的可见宽度收窄到 0.7×bezel，弯折只贴着边缘，不会一路压到面板中间。
-    float edgeBand = 1.0 - smoothstep(0.0, max(Shape.y * 0.7, 1.0), inward);
-    float3 color = lerp(innerColor, glass, edgeBand);
-    float surfaceAlpha = coverage * opacity * lerp(innerAlpha, 1.0, edgeBand);
-
-    // 清玻璃：30% 透明底 + 边缘细高光（不是全透明，所以能看到折射与边框）
-    float clearAlpha = lerp(0.30, 1.0, edgeBand * 0.25);
-    surfaceAlpha = lerp(surfaceAlpha, coverage * opacity * clearAlpha, clearRegion);
-    color = lerp(color, glass, clearRegion);
-
-    return float4(color * surfaceAlpha, surfaceAlpha);
+    // 抗锯齿：边界 1px 内收
+    float coverage = 1.0 - smoothstep(-1.0, 0.0, outside);
+    float alpha = coverage * saturate(Extra.y);
+    return float4(glass * alpha, alpha);
 }

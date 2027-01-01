@@ -36,19 +36,19 @@ namespace Pynelith.Glass.Demo
             // --remote：让窗口出现在远程桌面/串流/录屏画面里（不做截屏排除，停用屏幕采样）
             bool remote = Array.IndexOf(Environment.GetCommandLineArgs(), "--remote") >= 0;
 
-            // 液态玻璃：屏幕背景实时采样 + 圆角边缘真实折射 + 色散 + 跟手高光
+            // 液态玻璃：视频六层材质（默认参数：边宽 44 / 偏移 1.1 倍 / 衰减 2.6 / 放大 0.05 /
+            // 色散 ±15% / 模糊 2px / 浅色白 6%–22%、饱和度 180%、亮度 1.06）
             _liquid = LiquidGlassSurface.Install(Island, new LiquidGlassSurface.LiquidGlassStyle
             {
                 CornerRadius = 46,
-                BezelWidth = 26,
-                Thickness = 34,
-                GlassIor = 1.42,
-                Dispersion = 0.05,
-                TintAmount = 0.70,
-                TintTop = System.Windows.Media.Color.FromRgb(5, 6, 8),
-                TintBottom = System.Windows.Media.Color.FromRgb(24, 28, 36),
-                CaptureMargin = 120,
+                AutoTint = !remote,
+                FixedTintAmount = LiquidGlassMaterial.TintLightMin,
+                AutoInk = !remote,
+                DarkGlass = false,
+                SurfaceOpacity = remote ? 0.86 : 1.0,
+                CaptureMargin = 72,
                 ExcludeFromCapture = !remote,
+                UseScreenBackdrop = !remote,
             });
 
             // 默认不启用系统背景层：背景完全由玻璃着色器采样绘制
@@ -112,7 +112,7 @@ namespace Pynelith.Glass.Demo
             }
         }
 
-        /// <summary>切换玻璃浓度档位（染色强度 / 折射率 / 色散）。</summary>
+        /// <summary>切换玻璃浓度档位（着色透明度 / 色散）。</summary>
         private void ApplyPreset(double tintAmount, double ior, double dispersion, string label)
         {
             ApplyBackdrop(GlassBackdropKind.None, GlassSystemStyle.Acrylic, label);
@@ -120,7 +120,6 @@ namespace Pynelith.Glass.Demo
             _liquid?.Update(effect =>
             {
                 effect.TintAmount = tintAmount;
-                effect.GlassIor = ior;
                 effect.Dispersion = dispersion;
             });
         }

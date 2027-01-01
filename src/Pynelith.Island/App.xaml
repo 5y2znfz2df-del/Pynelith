@@ -2,5 +2,20 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ShutdownMode="OnMainWindowClose">
-    <Application.Resources />
+    <!--
+        全局资源字典（v0.5.0）：
+          DesignTokens = 颜色 / 圆角 / 间距 / 字体 / 控件高度 / 弹簧与动效参数
+          GlassTokens  = 液态玻璃材质令牌（模糊 / 折射 / 色散 / 边缘厚度 / Fresnel / 档位）
+          Controls     = 可复用控件样式（开关 / 交通灯 / 侧边栏 / 步进 / 下拉）
+        加载顺序即 StaticResource 可见顺序：后加载的字典可引用先加载的令牌。
+    -->
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Themes/DesignTokens.xaml"/>
+                <ResourceDictionary Source="Themes/GlassTokens.xaml"/>
+                <ResourceDictionary Source="Themes/Controls.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
 </Application>
