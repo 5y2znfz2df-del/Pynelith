@@ -15,7 +15,7 @@
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)](#快速开始)
 [![License](https://img.shields.io/badge/License-MIT-3DA639)](LICENSE)
-[![Status](https://img.shields.io/badge/status-beta%200.5.1-orange)](#roadmap)
+[![Status](https://img.shields.io/badge/status-beta%200.5.2-orange)](#roadmap)
 
 <img src="docs/preview.png" width="880" alt="Pynelith 预览" />
 
@@ -437,6 +437,8 @@ using IGlassSurface backdrop = GlassRenderer.Attach(window, new GlassOptions
 
 版本名称：`Pynelithbeta0.5.0`（Liquid Glass 改造的阶段 1–3：地基，默认观感不变）。
 
+> 0.5.2：设置窗口底部导航改为照搬 unzoid/liquid-glass（MIT）的液态玻璃标签栏：胶囊玻璃条、选中透镜可按下抬升/拖动跨页、拖动拉长、色散边；图标为自绘矢量。
+>
 > 0.5.1：修复展开闪黑与映射画面发糊（去掉形变期 0.55 倍降采样缓存）、边缘高光改为参考动效 gleam/glint、设置窗口改为底部悬浮玻璃导航胶囊 + 圆形搜索按钮。
 
 - **设计令牌**：新增 `Themes/DesignTokens.xaml`、`GlassTokens.xaml`、`Controls.xaml`

@@ -52,20 +52,14 @@ namespace Pynelith.Island.Views
         private SiriSpeaker? _previewSpeaker;
         private readonly List<Action> _refreshers = new List<Action>();
         private readonly Dictionary<string, UIElement> _pages = new Dictionary<string, UIElement>();
-        private readonly Dictionary<string, Button> _sideButtons = new Dictionary<string, Button>();
+
         private readonly Dictionary<string, string> _sideTitles = new Dictionary<string, string>();
         private string _currentPage = string.Empty;
         private bool _loading;
         private TextBlock? _emptyNotice;
         private string _searchQuery = string.Empty;
 
-        // 底部玻璃导航条的选中气泡（位置 / 宽度两条弹簧，参数取参考动效 tabs：响应 0.34s、阻尼比 0.82）
-        private readonly Dictionary<string, TextBlock> _tabIcons = new Dictionary<string, TextBlock>();
-        private readonly Dictionary<string, TextBlock> _tabLabels = new Dictionary<string, TextBlock>();
-        private readonly SpringChannel _tabX = new SpringChannel { Response = 0.34, Zeta = 0.82 };
-        private readonly SpringChannel _tabW = new SpringChannel { Response = 0.34, Zeta = 0.82 };
-        private bool _tabAnimating;
-        private long _tabLastTicks;
+
 
         /// <summary>系统当前深浅色模式的显示文本。</summary>
         private string _systemThemeLabel
@@ -126,13 +120,7 @@ namespace Pynelith.Island.Views
             SelectPage("general");
 
             StateChanged += OnWindowStateChanged;
-            Loaded += (_, _) => MoveTabBubble(_currentPage, false);
-            SizeChanged += (_, _) => MoveTabBubble(_currentPage, false);
-            Closed += (_, _) =>
-            {
-                StopTabAnimation();
-                _previewSpeaker?.Dispose();
-            };
+            Closed += (_, _) => _previewSpeaker?.Dispose();
         }
 
         #region 窗口外壳（macOS 交通灯）
@@ -197,96 +185,41 @@ namespace Pynelith.Island.Views
 
         #endregion
 
-        #region 侧边栏
+        #region 底部导航
 
         private sealed class PageEntry
         {
             public string Key = string.Empty;
             public string Title = string.Empty;
-            public string Glyph = string.Empty;
-            public Brush Icon = Brushes.Gray;
         }
 
         private void BuildSidebar()
         {
             var entries = new[]
             {
-                NewEntry("general", "通用", "⚙", LinearGradient("#8E8E93", "#636366")),
-                NewEntry("appearance", "外观", "◐", LinearGradient("#BF5AF2", "#8944AB")),
-                NewEntry("display", "显示内容", "▤", LinearGradient("#30D158", "#248A3D")),
-                NewEntry("size", "尺寸与位置", "⇲", LinearGradient("#64D2FF", "#0A84FF")),
-                NewEntry("notify", "通知与提示", "◈", LinearGradient("#FF6961", "#FF3B30")),
-                NewEntry("blob", "融球", "◍", LinearGradient("#FFD60A", "#FF9F0A")),
-                NewEntry("music", "音乐", "♫", LinearGradient("#FF6482", "#FF2D55")),
-                NewEntry("plugins", "插件", "◫", LinearGradient("#5E5CE6", "#3634A3")),
-                NewEntry("siri", "Siri", "◉", LinearGradient("#FF9F0A", "#FF6B00")),
+                new PageEntry { Key = "general", Title = "通用" },
+                new PageEntry { Key = "appearance", Title = "外观" },
+                new PageEntry { Key = "display", Title = "显示内容" },
+                new PageEntry { Key = "size", Title = "尺寸与位置" },
+                new PageEntry { Key = "notify", Title = "通知与提示" },
+                new PageEntry { Key = "blob", Title = "融球" },
+                new PageEntry { Key = "music", Title = "音乐" },
+                new PageEntry { Key = "plugins", Title = "插件" },
+                new PageEntry { Key = "siri", Title = "Siri" },
             };
 
-            // 液态玻璃导航胶囊：9 个分页均分宽度，图标在上、文字在下（参考图三）
-            TabRail.Width = 64 * entries.Length + 12;
-            var grid = new UniformGrid { Rows = 1, Columns = entries.Length };
-
+            // 底部液态玻璃标签栏（移植 unzoid/liquid-glass 的 GlassTabBar）
+            TabRail.SelectionChanged += OnTabSelected;
             foreach (var entry in entries)
             {
-                var icon = new TextBlock
-                {
-                    Text = entry.Glyph,
-                    FontSize = 16,
-                    Foreground = TextPrimary,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Margin = new Thickness(0, 0, 0, 1),
-                };
-
-                var label = new TextBlock
-                {
-                    Text = entry.Title,
-                    FontSize = 10.5,
-                    Foreground = TextPrimary,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                };
-
-                var stack = new StackPanel { Orientation = Orientation.Vertical };
-                stack.Children.Add(icon);
-                stack.Children.Add(label);
-
-                var button = new Button
-                {
-                    Style = (Style)FindResource("GlassTabButton"),
-                    Content = stack,
-                    Tag = entry.Key,
-                    ToolTip = entry.Title,
-                };
-                button.Click += OnSideClick;
-
-                _sideButtons[entry.Key] = button;
-                _tabIcons[entry.Key] = icon;
-                _tabLabels[entry.Key] = label;
                 _sideTitles[entry.Key] = entry.Title;
-                grid.Children.Add(button);
-            }
-
-            TabStack.Children.Add(grid);
-        }
-
-        private static PageEntry NewEntry(string key, string title, string glyph, Brush icon)
-            => new PageEntry { Key = key, Title = title, Glyph = glyph, Icon = icon };
-
-        private static Brush LinearGradient(string from, string to)
-            => new LinearGradientBrush(
-                (Color)ColorConverter.ConvertFromString(from),
-                (Color)ColorConverter.ConvertFromString(to),
-                new Point(0, 0),
-                new Point(1, 1));
-
-        private void OnSideClick(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button button && button.Tag is string key)
-            {
-                SelectPage(key);
+                TabRail.AddTab(GlassTabIcons.Create(entry.Key, entry.Title));
             }
         }
 
-        private void SelectPage(string key)
+        private void OnTabSelected(object? sender, string key) => SelectPage(key, fromTabBar: true);
+
+        private void SelectPage(string key, bool fromTabBar = false)
         {
             if (!_pages.ContainsKey(key) || _currentPage == key)
             {
@@ -294,13 +227,9 @@ namespace Pynelith.Island.Views
             }
 
             _currentPage = key;
-
-            foreach (var pair in _sideButtons)
+            if (!fromTabBar)
             {
-                bool active = pair.Key == key;
-                Brush ink = active ? AccentBrush : TextPrimary;
-                _tabIcons[pair.Key].Foreground = ink;
-                _tabLabels[pair.Key].Foreground = ink;
+                TabRail.SetSelected(key, true);
             }
 
             PageHost.Children.Clear();
@@ -312,104 +241,6 @@ namespace Pynelith.Island.Views
 
             PageTitle.Text = _sideTitles[key];
             ApplySearchFilter();
-            MoveTabBubble(key, true);
-        }
-
-        /// <summary>
-        /// 把选中气泡移到某个分页按钮下方（参考动效：弹簧位置 + 弹簧宽度，移动越快气泡被拉得越长，
-        /// 落位回弹收回；关闭系统动画或动画时长设 0 时直接落位）。
-        /// </summary>
-        private void MoveTabBubble(string key, bool animate)
-        {
-            if (!_sideButtons.TryGetValue(key, out Button? button) || !IsLoaded || TabRailHost.ActualWidth <= 0)
-            {
-                return;
-            }
-
-            button.UpdateLayout();
-            if (button.ActualWidth <= 0)
-            {
-                return;
-            }
-
-            Point origin = button.TransformToAncestor(TabRailHost).Transform(new Point(0, 0));
-            double left = origin.X;
-            double width = button.ActualWidth;
-
-            if (!animate || !SystemParameters.ClientAreaAnimation || Config.AnimationDurationMs <= 0)
-            {
-                StopTabAnimation();
-                _tabX.SnapTo(left);
-                _tabW.SnapTo(width);
-                ApplyTabBubble(left, width);
-                return;
-            }
-
-            if (_tabW.Value <= 0)
-            {
-                // 首次出现：直接落在目标上，不做从 0 展开的难看动画
-                _tabX.Value = left;
-                _tabW.Value = width;
-            }
-
-            _tabX.SetTarget(left);
-            _tabW.SetTarget(width);
-            EnsureTabAnimation();
-        }
-
-        private void EnsureTabAnimation()
-        {
-            if (_tabAnimating)
-            {
-                return;
-            }
-
-            _tabAnimating = true;
-            _tabLastTicks = Stopwatch.GetTimestamp();
-            CompositionTarget.Rendering += OnTabFrame;
-        }
-
-        private void StopTabAnimation()
-        {
-            if (!_tabAnimating)
-            {
-                return;
-            }
-
-            _tabAnimating = false;
-            CompositionTarget.Rendering -= OnTabFrame;
-        }
-
-        private void OnTabFrame(object? sender, EventArgs e)
-        {
-            long now = Stopwatch.GetTimestamp();
-            double dt = (now - _tabLastTicks) / (double)Stopwatch.Frequency;
-            if (dt < 1.0 / 120 - 0.0005)
-            {
-                return;
-            }
-
-            _tabLastTicks = now;
-            bool settledX = _tabX.Advance(dt);
-            bool settledW = _tabW.Advance(dt);
-
-            // 拉伸：横向速度越大气泡越宽，落位后自然收回
-            double stretch = Math.Min(Math.Abs(_tabX.Velocity) * 0.018, 14);
-            ApplyTabBubble(_tabX.Value - stretch * 0.5, _tabW.Value + stretch);
-
-            if (settledX && settledW)
-            {
-                _tabX.Value = _tabX.Target;
-                _tabW.Value = _tabW.Target;
-                ApplyTabBubble(_tabX.Target, _tabW.Target);
-                StopTabAnimation();
-            }
-        }
-
-        private void ApplyTabBubble(double left, double width)
-        {
-            TabBubble.Width = Math.Max(0, width);
-            Canvas.SetLeft(TabBubble, Math.Max(0, left));
         }
 
         /// <summary>底部圆形搜索按钮：展开 / 收起标题栏里的搜索框。</summary>
